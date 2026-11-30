@@ -30,11 +30,11 @@ export const DEFAULT_KEA_CONFIG: KeaConfig = {
   enabled: true,
   erPeriod: 20,
   vwapPeriod: 48,
-  erImpulseThreshold: 0.32,
+  erImpulseThreshold: 0.27,
   erRevertThreshold: 0.24,
-  zScoreEntry: 2.1,
-  atrStopMult: 1.35,
-  trailAfterR: 1.2,
+  zScoreEntry: 1.9,
+  atrStopMult: 1.55,
+  trailAfterR: 1.15,
   use4hTrendFilter: true,
   enableImpulseMode: true,
   enableRevertMode: true,
@@ -129,9 +129,10 @@ function computeRollingVwapAndZ(
       varSum += vol * Math.pow(typical - meanVwap, 2);
     }
 
-    const atrFallback = !isNaN(atrSeries[i]) && atrSeries[i] > 0
-      ? atrSeries[i] * 0.65
-      : candles[i].close * 0.004;
+    const atrFallback =
+      !isNaN(atrSeries[i]) && atrSeries[i] > 0
+        ? atrSeries[i] * 0.65
+        : candles[i].close * 0.004;
     const stdVwap = Math.max(
       atrFallback,
       vSum > 0 ? Math.sqrt(varSum / vSum) : atrFallback
@@ -145,7 +146,8 @@ function computeRollingVwapAndZ(
 
 /**
  * Отношение волатильностей Гармана–Класса (быстрая 6 свечей / медленная 36 свечей):
- * VR < 0.72 сигнализирует сжатие энергии перед направленным пробоем.
+ * VR < 0.92 сигнализирует сжатие энергии перед направленным пробоем;
+ * VR > 1.25 предупреждает об уже состоявшемся выбросе/кульминации.
  */
 function computeGarmanKlassVolRatio(candles: Candle[]): number[] {
   const res: number[] = new Array(candles.length).fill(1.0);
@@ -188,9 +190,11 @@ export interface KeaSimulationResult {
 }
 
 /**
- * Полный расчет авторской математической стратегии Kalman-Entropy Alpha (KEA-30m):
- * - Режим A (IMPULSE): пробой адаптивной линии Калмана после сжатия Гармана–Класса при высоком ER и Z in [0.55, 2.3].
- * - Режим B (Z_REVERT): статистический возврат к 24h Rolling VWAP при низком ER и |Z| >= zScoreEntry.
+ * Полный расчет авторской математической стратегии Kalman-Entropy Alpha (KEA-30m v2):
+ * - Режим A (IMPULSE): пробой адаптивной линии Калмана после сжатия Гармана–Класса (recentMinGk <= 0.92, gkRatio <= 1.20)
+ *   по направлению 4h EMA 200 и по правильную сторону от 24ч VWAP (|Z| в [0.25, 1.55], без погони за кульминацией).
+ * - Режим B (Z_REVERT): статистический возврат к 24ч Rolling VWAP в спокойном режиме (ER <= erRevertThreshold),
+ *   строго по направлению 4h-тренда (и без макро-перерастяжения |4h dist| > 8.5%) с подтверждением RSI и свечой отбоя.
  */
 export function computeKeaAlphaSeries(
   candles: Candle[],
@@ -228,6 +232,8 @@ export function computeKeaAlphaSeries(
   let activeMode: KeaModeType = 'IMPULSE';
   let entryPrice = 0;
   let entryTimestamp = 0;
+  let entryBarIndex = 0;
+  let initialStopPrice = 0;
   let stopPrice = 0;
   let targetPrice = 0;
   let initialRisk = 0;
@@ -242,12 +248,12 @@ export function computeKeaAlphaSeries(
     const c = candles[i];
     const prevC = i > 0 ? candles[i - 1] : c;
     const ind = indicators[i];
+    const prevInd = i > 0 ? indicators[i - 1] : ind;
     const er = erSeries[i] ?? 0;
     const kalman = kalmanSeries[i] ?? c.close;
     const prevKalman = i > 0 ? kalmanSeries[i - 1] : kalman;
     const vwap = vwapSeries[i] ?? c.close;
     const z = zSeries[i] ?? 0;
-    const prevZ = i > 0 ? zSeries[i - 1] : z;
     const gkRatio = gkRatioSeries[i] ?? 1.0;
     const atr = !isNaN(atrSeries[i]) && atrSeries[i] > 0 ? atrSeries[i] : c.close * 0.01;
 
@@ -274,7 +280,7 @@ export function computeKeaAlphaSeries(
       const bbWidth = ind?.bbWidth ?? 3.0;
       const minBbWidth = options?.minBbWidth ?? 1.5;
 
-      // 1. Управление открытой позицией (SL / TP / Адаптивный трейлинг Калмана)
+      // 1. Управление открытой позицией (SL / TP / Трейлинг Калмана после 1.15R)
       if (position === 1) {
         let closedPrice: number | null = null;
         let closeReason: 'TP' | 'SL' | 'SIGNAL' = 'SL';
@@ -282,24 +288,27 @@ export function computeKeaAlphaSeries(
         if (c.low <= stopPrice) {
           closedPrice = stopPrice;
           closeReason = beMoved ? 'SIGNAL' : 'SL';
-        } else if (activeMode === 'Z_REVERT' && c.high >= targetPrice) {
+        } else if (c.high >= targetPrice) {
           closedPrice = targetPrice;
           closeReason = 'TP';
         } else if (activeMode === 'IMPULSE') {
           if (!beMoved && c.high >= entryPrice + initialRisk * config.trailAfterR) {
             beMoved = true;
-            stopPrice = Math.max(stopPrice, entryPrice);
+            stopPrice = Math.max(stopPrice, entryPrice + initialRisk * 0.25);
           }
           if (beMoved) {
-            const kalmanTrail = kalman - atr * 0.45;
+            const kalmanTrail = kalman - atr * 0.6;
             if (kalmanTrail > stopPrice) {
               stopPrice = kalmanTrail;
             }
           }
-          if (c.high >= targetPrice) {
-            closedPrice = targetPrice;
-            closeReason = 'TP';
-          } else if (beMoved && c.close < kalman && c.close > entryPrice) {
+        } else {
+          // Z_REVERT: фиксация части риска в плюс при 65% пути к цели + лимит удержания 20 свечей (10ч)
+          if (!beMoved && c.high >= entryPrice + (targetPrice - entryPrice) * 0.65) {
+            beMoved = true;
+            stopPrice = Math.max(stopPrice, entryPrice + initialRisk * 0.15);
+          }
+          if (i - entryBarIndex >= 20) {
             closedPrice = c.close;
             closeReason = 'SIGNAL';
           }
@@ -308,7 +317,7 @@ export function computeKeaAlphaSeries(
         if (closedPrice !== null) {
           const pnlPercent = ((closedPrice - entryPrice) / entryPrice) * 100;
           trades.push({
-            id: `kea-${symbol}-${entryTimestamp}`,
+            id: `kea2-${symbol}-${entryTimestamp}`,
             symbol,
             baseAsset: asset.baseAsset,
             strategyId: 'kea_alpha',
@@ -317,7 +326,7 @@ export function computeKeaAlphaSeries(
             exitTimestamp: c.timestamp,
             entryPrice,
             exitPrice: closedPrice,
-            stopPrice,
+            stopPrice: initialStopPrice,
             targetPrice,
             pnlPercent,
             isWin: pnlPercent > 0,
@@ -348,7 +357,7 @@ export function computeKeaAlphaSeries(
             type: 'KEA EXIT',
             price: closedPrice,
             entryPrice,
-            stopPrice,
+            stopPrice: initialStopPrice,
             targetPrice,
             rsiValue: ind?.rsi ?? 50,
             bbUpper: ind?.bbUpper ?? c.high,
@@ -366,6 +375,9 @@ export function computeKeaAlphaSeries(
             timeframe,
             telegramSent: false,
           });
+        } else {
+          barStopPrice = stopPrice;
+          barTargetPrice = targetPrice;
         }
       } else if (position === -1) {
         let closedPrice: number | null = null;
@@ -374,24 +386,26 @@ export function computeKeaAlphaSeries(
         if (c.high >= stopPrice) {
           closedPrice = stopPrice;
           closeReason = beMoved ? 'SIGNAL' : 'SL';
-        } else if (activeMode === 'Z_REVERT' && c.low <= targetPrice) {
+        } else if (c.low <= targetPrice) {
           closedPrice = targetPrice;
           closeReason = 'TP';
         } else if (activeMode === 'IMPULSE') {
           if (!beMoved && c.low <= entryPrice - initialRisk * config.trailAfterR) {
             beMoved = true;
-            stopPrice = Math.min(stopPrice, entryPrice);
+            stopPrice = Math.min(stopPrice, entryPrice - initialRisk * 0.25);
           }
           if (beMoved) {
-            const kalmanTrail = kalman + atr * 0.45;
+            const kalmanTrail = kalman + atr * 0.6;
             if (kalmanTrail < stopPrice) {
               stopPrice = kalmanTrail;
             }
           }
-          if (c.low <= targetPrice) {
-            closedPrice = targetPrice;
-            closeReason = 'TP';
-          } else if (beMoved && c.close > kalman && c.close < entryPrice) {
+        } else {
+          if (!beMoved && c.low <= entryPrice - (entryPrice - targetPrice) * 0.65) {
+            beMoved = true;
+            stopPrice = Math.min(stopPrice, entryPrice - initialRisk * 0.15);
+          }
+          if (i - entryBarIndex >= 20) {
             closedPrice = c.close;
             closeReason = 'SIGNAL';
           }
@@ -400,7 +414,7 @@ export function computeKeaAlphaSeries(
         if (closedPrice !== null) {
           const pnlPercent = ((entryPrice - closedPrice) / entryPrice) * 100;
           trades.push({
-            id: `kea-${symbol}-${entryTimestamp}`,
+            id: `kea2-${symbol}-${entryTimestamp}`,
             symbol,
             baseAsset: asset.baseAsset,
             strategyId: 'kea_alpha',
@@ -409,7 +423,7 @@ export function computeKeaAlphaSeries(
             exitTimestamp: c.timestamp,
             entryPrice,
             exitPrice: closedPrice,
-            stopPrice,
+            stopPrice: initialStopPrice,
             targetPrice,
             pnlPercent,
             isWin: pnlPercent > 0,
@@ -440,7 +454,7 @@ export function computeKeaAlphaSeries(
             type: 'KEA EXIT',
             price: closedPrice,
             entryPrice,
-            stopPrice,
+            stopPrice: initialStopPrice,
             targetPrice,
             rsiValue: ind?.rsi ?? 50,
             bbUpper: ind?.bbUpper ?? c.high,
@@ -458,6 +472,9 @@ export function computeKeaAlphaSeries(
             timeframe,
             telegramSent: false,
           });
+        } else {
+          barStopPrice = stopPrice;
+          barTargetPrice = targetPrice;
         }
       }
 
@@ -465,6 +482,8 @@ export function computeKeaAlphaSeries(
       if (position === 0 && i >= cooldownUntil) {
         const range = Math.max(1e-9, c.high - c.low);
         const closePos = (c.close - c.low) / range;
+        const rsi = ind?.rsi ?? 50;
+        const prevRsi = prevInd?.rsi ?? rsi;
 
         // Взведение Z-Revert зоны
         if (z <= -config.zScoreEntry) {
@@ -474,19 +493,19 @@ export function computeKeaAlphaSeries(
           revertSellArmedBar = i;
           revertBuyArmedBar = null;
         }
-        if (revertBuyArmedBar !== null && (i - revertBuyArmedBar > 4 || z > -0.3)) {
+        if (revertBuyArmedBar !== null && (i - revertBuyArmedBar > 4 || z > -0.7)) {
           revertBuyArmedBar = null;
         }
-        if (revertSellArmedBar !== null && (i - revertSellArmedBar > 4 || z < 0.3)) {
+        if (revertSellArmedBar !== null && (i - revertSellArmedBar > 4 || z < 0.7)) {
           revertSellArmedBar = null;
         }
 
-        // Проверяем сжатие волатильности за последние 4 свечи
+        // Проверяем сжатие волатильности за последние 5 свечей (без уже состоявшейся кульминации)
         let recentMinGk = gkRatio;
-        for (let k = Math.max(0, i - 3); k <= i; k++) {
+        for (let k = Math.max(0, i - 4); k <= i; k++) {
           if (gkRatioSeries[k] < recentMinGk) recentMinGk = gkRatioSeries[k];
         }
-        const hadCompression = recentMinGk <= 0.88 || gkRatio <= 0.94;
+        const hadControlledCompression = recentMinGk <= 0.92 && gkRatio <= 1.2;
 
         const allowLong4h =
           !config.use4hTrendFilter || isSignalAllowedBy4hTrend('LONG', trendAtBar);
@@ -496,11 +515,11 @@ export function computeKeaAlphaSeries(
         let entryDir: 'LONG' | 'SHORT' | null = null;
         let entryModeDetected: KeaModeType = 'IMPULSE';
 
-        // Режим А: Импульсный выстрел (высокий ER + пробой Калмана + здоровый Z)
+        // Режим А: Импульсный пробой (сжатие GK -> пробой Калмана по VWAP и 4h-тренду, без перегрева Z)
         if (
           config.enableImpulseMode &&
           er >= config.erImpulseThreshold &&
-          hadCompression
+          hadControlledCompression
         ) {
           const crossedAboveKalman = prevC.close <= prevKalman && c.close > kalman;
           const kalmanPushUp = c.close > kalman && kalman > prevKalman && c.close > prevC.high;
@@ -510,36 +529,69 @@ export function computeKeaAlphaSeries(
           if (
             allowLong4h &&
             (crossedAboveKalman || kalmanPushUp) &&
-            z >= 0.45 &&
-            z <= 2.35 &&
+            c.close > vwap &&
+            z >= 0.25 &&
+            z <= 1.55 &&
             closePos >= 0.56 &&
-            volumeRatio >= 1.05
+            volumeRatio >= 1.0 &&
+            volumeRatio <= 3.5
           ) {
             entryDir = 'LONG';
             entryModeDetected = 'IMPULSE';
           } else if (
             allowShort4h &&
             (crossedBelowKalman || kalmanPushDown) &&
-            z <= -0.45 &&
-            z >= -2.35 &&
+            c.close < vwap &&
+            z <= -0.25 &&
+            z >= -1.55 &&
             closePos <= 0.44 &&
-            volumeRatio >= 1.05
+            volumeRatio >= 1.0 &&
+            volumeRatio <= 3.5
           ) {
             entryDir = 'SHORT';
             entryModeDetected = 'IMPULSE';
           }
         }
 
-        // Режим Б: Упругий возврат к 24h Rolling VWAP (низкий ER + разворотная свеча от экстремального Z)
-        if (!entryDir && config.enableRevertMode && er <= config.erRevertThreshold) {
-          const bullReversal = c.close > c.open || (z > prevZ + 0.12 && closePos >= 0.55);
-          const bearReversal = c.close < c.open || (z < prevZ - 0.12 && closePos <= 0.45);
+        // Режим Б: Возврат к 24h Rolling VWAP (спокойный рынок, по 4h-тренду и без макро-перекоса >8.5%)
+        const macroDist = trendAtBar ? Math.abs(trendAtBar.distancePercent) : 0;
+        if (
+          !entryDir &&
+          config.enableRevertMode &&
+          er <= config.erRevertThreshold &&
+          gkRatio <= 1.25 &&
+          (!config.use4hTrendFilter || macroDist <= 8.5)
+        ) {
+          const bullReversal =
+            c.close > c.open &&
+            c.close > prevC.close &&
+            closePos >= 0.6 &&
+            rsi <= 42 &&
+            rsi > prevRsi + 1.0;
+          const bearReversal =
+            c.close < c.open &&
+            c.close < prevC.close &&
+            closePos <= 0.4 &&
+            rsi >= 58 &&
+            rsi < prevRsi - 1.0;
 
-          if (revertBuyArmedBar !== null && bullReversal && c.close < vwap) {
+          if (
+            allowLong4h &&
+            revertBuyArmedBar !== null &&
+            bullReversal &&
+            z <= -1.0 &&
+            c.close < vwap
+          ) {
             entryDir = 'LONG';
             entryModeDetected = 'Z_REVERT';
             revertBuyArmedBar = null;
-          } else if (revertSellArmedBar !== null && bearReversal && c.close > vwap) {
+          } else if (
+            allowShort4h &&
+            revertSellArmedBar !== null &&
+            bearReversal &&
+            z >= 1.0 &&
+            c.close > vwap
+          ) {
             entryDir = 'SHORT';
             entryModeDetected = 'Z_REVERT';
             revertSellArmedBar = null;
@@ -547,11 +599,17 @@ export function computeKeaAlphaSeries(
         }
 
         if (entryDir) {
-          const riskDist = Math.max(c.close * 0.004, atr * config.atrStopMult);
+          const slMult =
+            entryModeDetected === 'Z_REVERT'
+              ? Math.max(config.atrStopMult, 1.65)
+              : config.atrStopMult;
+          const riskDist = Math.max(c.close * 0.0045, atr * slMult);
+
           position = entryDir === 'LONG' ? 1 : -1;
           activeMode = entryModeDetected;
           entryPrice = c.close;
           entryTimestamp = c.timestamp;
+          entryBarIndex = i;
           initialRisk = riskDist;
           beMoved = false;
 
@@ -559,18 +617,19 @@ export function computeKeaAlphaSeries(
             stopPrice = entryPrice - riskDist;
             targetPrice =
               entryModeDetected === 'Z_REVERT'
-                ? Math.max(vwap, entryPrice + riskDist * 1.1)
-                : entryPrice + riskDist * 2.1;
+                ? Math.max(entryPrice + riskDist, Math.min(vwap, entryPrice + riskDist * 1.45))
+                : entryPrice + riskDist * 1.65;
             barSignal = 'KEA LONG';
           } else {
             stopPrice = entryPrice + riskDist;
             targetPrice =
               entryModeDetected === 'Z_REVERT'
-                ? Math.min(vwap, entryPrice - riskDist * 1.1)
-                : entryPrice - riskDist * 2.1;
+                ? Math.min(entryPrice - riskDist, Math.max(vwap, entryPrice - riskDist * 1.45))
+                : entryPrice - riskDist * 1.65;
             barSignal = 'KEA SHORT';
           }
 
+          initialStopPrice = stopPrice;
           barMode = entryModeDetected;
           barEntryPrice = entryPrice;
           barStopPrice = stopPrice;

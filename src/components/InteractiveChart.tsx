@@ -1806,34 +1806,37 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             {showBjBot && visibleBjBars.length > 0 && (
               <g>
                 {visibleBjBars.map((bar, idx) => {
-                  if (idx === 0) return null;
-                  const prevBar = visibleBjBars[idx - 1];
-                  const x1 = getX(idx - 1);
+                  const prevBar = idx > 0 ? visibleBjBars[idx - 1] : null;
+                  const x1 = idx > 0 ? getX(idx - 1) : getX(idx) - slotWidth * 0.45;
                   const x2 = getX(idx);
 
                   return (
                     <g key={`bj-seg-${idx}`}>
-                      <line
-                        x1={x1}
-                        y1={getY(prevBar.ma1)}
-                        x2={x2}
-                        y2={getY(bar.ma1)}
-                        stroke={bar.ma1Rising ? '#60A5FA' : '#F87171'}
-                        strokeWidth="1.7"
-                      />
-                      <line
-                        x1={x1}
-                        y1={getY(prevBar.ma2)}
-                        x2={x2}
-                        y2={getY(bar.ma2)}
-                        stroke={bar.ma2Rising ? '#60A5FA' : '#F87171'}
-                        strokeWidth="1.7"
-                        strokeOpacity="0.8"
-                      />
-                      {bar.stopPrice !== null && prevBar.stopPrice !== null && (
+                      {prevBar && (
+                        <>
+                          <line
+                            x1={x1}
+                            y1={getY(prevBar.ma1)}
+                            x2={x2}
+                            y2={getY(bar.ma1)}
+                            stroke={bar.ma1Rising ? '#60A5FA' : '#F87171'}
+                            strokeWidth="1.7"
+                          />
+                          <line
+                            x1={x1}
+                            y1={getY(prevBar.ma2)}
+                            x2={x2}
+                            y2={getY(bar.ma2)}
+                            stroke={bar.ma2Rising ? '#60A5FA' : '#F87171'}
+                            strokeWidth="1.7"
+                            strokeOpacity="0.8"
+                          />
+                        </>
+                      )}
+                      {bar.stopPrice !== null && (
                         <line
-                          x1={x1}
-                          y1={getY(prevBar.stopPrice)}
+                          x1={prevBar && prevBar.stopPrice !== null ? x1 : x2 - slotWidth * 0.45}
+                          y1={getY(prevBar && prevBar.stopPrice !== null ? prevBar.stopPrice : bar.stopPrice)}
                           x2={x2}
                           y2={getY(bar.stopPrice)}
                           stroke="#F43F5E"
@@ -1841,10 +1844,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                           strokeDasharray="3 2"
                         />
                       )}
-                      {bar.targetPrice !== null && prevBar.targetPrice !== null && (
+                      {bar.targetPrice !== null && (
                         <line
-                          x1={x1}
-                          y1={getY(prevBar.targetPrice)}
+                          x1={prevBar && prevBar.targetPrice !== null ? x1 : x2 - slotWidth * 0.45}
+                          y1={getY(prevBar && prevBar.targetPrice !== null ? prevBar.targetPrice : bar.targetPrice)}
                           x2={x2}
                           y2={getY(bar.targetPrice)}
                           stroke="#10B981"
@@ -1881,16 +1884,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                   strokeOpacity="0.92"
                 />
                 {visibleKeaBars.map((bar, idx) => {
-                  if (idx === 0) return null;
-                  const prevBar = visibleKeaBars[idx - 1];
-                  const x1 = getX(idx - 1);
+                  const prevBar = idx > 0 ? visibleKeaBars[idx - 1] : null;
+                  const x1 = idx > 0 ? getX(idx - 1) : getX(idx) - slotWidth * 0.45;
                   const x2 = getX(idx);
                   return (
                     <g key={`kea-lvl-${idx}`}>
-                      {bar.stopPrice !== null && prevBar.stopPrice !== null && (
+                      {bar.stopPrice !== null && (
                         <line
-                          x1={x1}
-                          y1={getY(prevBar.stopPrice)}
+                          x1={prevBar && prevBar.stopPrice !== null ? x1 : x2 - slotWidth * 0.45}
+                          y1={getY(prevBar && prevBar.stopPrice !== null ? prevBar.stopPrice : bar.stopPrice)}
                           x2={x2}
                           y2={getY(bar.stopPrice)}
                           stroke="#FB7185"
@@ -1898,10 +1900,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                           strokeDasharray="2 2"
                         />
                       )}
-                      {bar.targetPrice !== null && prevBar.targetPrice !== null && (
+                      {bar.targetPrice !== null && (
                         <line
-                          x1={x1}
-                          y1={getY(prevBar.targetPrice)}
+                          x1={prevBar && prevBar.targetPrice !== null ? x1 : x2 - slotWidth * 0.45}
+                          y1={getY(prevBar && prevBar.targetPrice !== null ? prevBar.targetPrice : bar.targetPrice)}
                           x2={x2}
                           y2={getY(bar.targetPrice)}
                           stroke="#A3E635"
@@ -1985,157 +1987,203 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
               );
             })}
 
-            {/* Метки сигналов */}
+            {/* Вертикальные направляющие сигналов внутри клиппинга */}
             {showSignals &&
               visibleCandles.map((c, idx) => {
                 const candleSignals = signalMap.get(c.timestamp);
                 if (!candleSignals || candleSignals.length === 0) return null;
-
                 const x = getX(idx);
-                let belowCount = 0;
-                let aboveCount = 0;
-
                 return (
-                  <g key={`sig-group-${c.timestamp}`}>
+                  <g key={`sig-guides-${c.timestamp}`}>
                     {candleSignals.map((sig) => {
-                      const isBelow =
-                        sig.type === 'OVERSOLD_BUY' ||
-                        sig.type === 'LONG' ||
-                        sig.type === 'S EXIT' ||
-                        sig.type === 'KEA LONG';
-
-                      const stackOffset = isBelow ? belowCount * 22 : aboveCount * 22;
-                      if (isBelow) belowCount++;
-                      else aboveCount++;
-
-                      const markerY = isBelow
-                        ? getY(c.low) + 15 + stackOffset
-                        : getY(c.high) - 15 - stackOffset;
-
-                      let badgeColor = '#38BDF8';
-                      let textColor = '#090B0E';
-                      let labelText = 'BUY';
-                      let boxWidth = 34;
-
-                      if (sig.type === 'OVERSOLD_BUY') {
-                        badgeColor = '#38BDF8';
-                        textColor = '#090B0E';
-                        labelText = 'BUY';
-                        boxWidth = 30;
-                      } else if (sig.type === 'OVERBOUGHT_SELL') {
-                        badgeColor = '#F43F5E';
-                        textColor = '#FFFFFF';
-                        labelText = 'SELL';
-                        boxWidth = 32;
-                      } else if (sig.type === 'LONG') {
-                        badgeColor = '#3B82F6';
-                        textColor = '#FFFFFF';
-                        labelText = 'LONG';
-                        boxWidth = 34;
-                      } else if (sig.type === 'SHORT') {
-                        badgeColor = '#F59E0B';
-                        textColor = '#090B0E';
-                        labelText = 'SHORT';
-                        boxWidth = 38;
-                      } else if (sig.type === 'L EXIT') {
-                        badgeColor = '#8B5CF6';
-                        textColor = '#FFFFFF';
-                        labelText = 'L EXIT';
-                        boxWidth = 44;
-                      } else if (sig.type === 'S EXIT') {
-                        badgeColor = '#14B8A6';
-                        textColor = '#090B0E';
-                        labelText = 'S EXIT';
-                        boxWidth = 44;
-                      } else if (sig.type === 'KEA LONG') {
-                        badgeColor = '#D946EF';
-                        textColor = '#FFFFFF';
-                        labelText = 'KEA LONG';
-                        boxWidth = 48;
-                      } else if (sig.type === 'KEA SHORT') {
-                        badgeColor = '#EC4899';
-                        textColor = '#FFFFFF';
-                        labelText = 'KEA SHORT';
-                        boxWidth = 52;
-                      } else if (sig.type === 'KEA EXIT') {
-                        badgeColor = '#EAB308';
-                        textColor = '#090B0E';
-                        labelText = 'KEA EXIT';
-                        boxWidth = 48;
-                      }
-
+                      let guideColor = '#38BDF8';
+                      if (sig.type === 'OVERBOUGHT_SELL') guideColor = '#F43F5E';
+                      else if (sig.type === 'LONG') guideColor = '#3B82F6';
+                      else if (sig.type === 'SHORT') guideColor = '#F59E0B';
+                      else if (sig.type === 'L EXIT') guideColor = '#8B5CF6';
+                      else if (sig.type === 'S EXIT') guideColor = '#14B8A6';
+                      else if (sig.type === 'KEA LONG') guideColor = '#D946EF';
+                      else if (sig.type === 'KEA SHORT') guideColor = '#EC4899';
+                      else if (sig.type === 'KEA EXIT') guideColor = '#EAB308';
                       return (
-                        <g key={`sig-${c.timestamp}-${sig.id}`}>
-                          <line
-                            x1={x}
-                            y1={padTop}
-                            x2={x}
-                            y2={padTop + plotHeight}
-                            stroke={badgeColor}
-                            strokeWidth="1"
-                            strokeDasharray="2 3"
-                            strokeOpacity="0.3"
-                          />
-                          {isBelow ? (
-                            <g>
-                              <polygon
-                                points={`${x},${markerY - 8} ${x - 5},${markerY + 2} ${x + 5},${markerY + 2}`}
-                                fill={badgeColor}
-                              />
-                              <rect
-                                x={x - boxWidth / 2}
-                                y={markerY + 4}
-                                width={boxWidth}
-                                height={14}
-                                rx="3"
-                                fill={badgeColor}
-                              />
-                              <text
-                                x={x}
-                                y={markerY + 13.5}
-                                textAnchor="middle"
-                                fill={textColor}
-                                fontSize="8"
-                                fontWeight="bold"
-                                fontFamily="JetBrains Mono, monospace"
-                              >
-                                {labelText}
-                              </text>
-                            </g>
-                          ) : (
-                            <g>
-                              <polygon
-                                points={`${x},${markerY + 8} ${x - 5},${markerY - 2} ${x + 5},${markerY - 2}`}
-                                fill={badgeColor}
-                              />
-                              <rect
-                                x={x - boxWidth / 2}
-                                y={markerY - 18}
-                                width={boxWidth}
-                                height={14}
-                                rx="3"
-                                fill={badgeColor}
-                              />
-                              <text
-                                x={x}
-                                y={markerY - 8.5}
-                                textAnchor="middle"
-                                fill={textColor}
-                                fontSize="8"
-                                fontWeight="bold"
-                                fontFamily="JetBrains Mono, monospace"
-                              >
-                                {labelText}
-                              </text>
-                            </g>
-                          )}
-                        </g>
+                        <line
+                          key={`sig-line-${c.timestamp}-${sig.id}`}
+                          x1={x}
+                          y1={padTop}
+                          x2={x}
+                          y2={padTop + plotHeight}
+                          stroke={guideColor}
+                          strokeWidth="1"
+                          strokeDasharray="2 3"
+                          strokeOpacity="0.3"
+                        />
                       );
                     })}
                   </g>
                 );
               })}
           </g>
+
+          {/* Метки сигналов вне жесткого клиппинга (с безопасным прижатием к границам, чтобы BUY/SELL/KEA не обрезались у хаев и лоев) */}
+          {showSignals &&
+            visibleCandles.map((c, idx) => {
+              const candleSignals = signalMap.get(c.timestamp);
+              if (!candleSignals || candleSignals.length === 0) return null;
+
+              const x = getX(idx);
+              const minMarkerY = padTop + 20;
+              const maxMarkerY = padTop + plotHeight - 20;
+              let belowCount = 0;
+              let aboveCount = 0;
+
+              return (
+                <g key={`sig-group-${c.timestamp}`}>
+                  {candleSignals.map((sig) => {
+                    const isKeaShortExit =
+                      sig.type === 'KEA EXIT' &&
+                      sig.targetPrice !== undefined &&
+                      sig.entryPrice !== undefined &&
+                      sig.targetPrice < sig.entryPrice;
+
+                    const isBelow =
+                      sig.type === 'OVERSOLD_BUY' ||
+                      sig.type === 'LONG' ||
+                      sig.type === 'S EXIT' ||
+                      sig.type === 'KEA LONG' ||
+                      isKeaShortExit;
+
+                    const stackOffset = isBelow ? belowCount * 22 : aboveCount * 22;
+                    if (isBelow) belowCount++;
+                    else aboveCount++;
+
+                    const rawBaseY = isBelow ? getY(c.low) + 15 : getY(c.high) - 15;
+                    const clampedBaseY = Math.max(minMarkerY, Math.min(maxMarkerY, rawBaseY));
+                    const markerY = isBelow
+                      ? rawBaseY + stackOffset > maxMarkerY
+                        ? Math.max(minMarkerY, maxMarkerY - stackOffset)
+                        : clampedBaseY + stackOffset
+                      : rawBaseY - stackOffset < minMarkerY
+                      ? Math.min(maxMarkerY, minMarkerY + stackOffset)
+                      : clampedBaseY - stackOffset;
+
+                    let badgeColor = '#38BDF8';
+                    let textColor = '#090B0E';
+                    let labelText = 'BUY';
+                    let boxWidth = 34;
+
+                    if (sig.type === 'OVERSOLD_BUY') {
+                      badgeColor = '#38BDF8';
+                      textColor = '#090B0E';
+                      labelText = 'BUY';
+                      boxWidth = 30;
+                    } else if (sig.type === 'OVERBOUGHT_SELL') {
+                      badgeColor = '#F43F5E';
+                      textColor = '#FFFFFF';
+                      labelText = 'SELL';
+                      boxWidth = 32;
+                    } else if (sig.type === 'LONG') {
+                      badgeColor = '#3B82F6';
+                      textColor = '#FFFFFF';
+                      labelText = 'LONG';
+                      boxWidth = 34;
+                    } else if (sig.type === 'SHORT') {
+                      badgeColor = '#F59E0B';
+                      textColor = '#090B0E';
+                      labelText = 'SHORT';
+                      boxWidth = 38;
+                    } else if (sig.type === 'L EXIT') {
+                      badgeColor = '#8B5CF6';
+                      textColor = '#FFFFFF';
+                      labelText = 'L EXIT';
+                      boxWidth = 44;
+                    } else if (sig.type === 'S EXIT') {
+                      badgeColor = '#14B8A6';
+                      textColor = '#090B0E';
+                      labelText = 'S EXIT';
+                      boxWidth = 44;
+                    } else if (sig.type === 'KEA LONG') {
+                      badgeColor = '#D946EF';
+                      textColor = '#FFFFFF';
+                      labelText = 'KEA LONG';
+                      boxWidth = 48;
+                    } else if (sig.type === 'KEA SHORT') {
+                      badgeColor = '#EC4899';
+                      textColor = '#FFFFFF';
+                      labelText = 'KEA SHORT';
+                      boxWidth = 52;
+                    } else if (sig.type === 'KEA EXIT') {
+                      badgeColor = '#EAB308';
+                      textColor = '#090B0E';
+                      labelText = 'KEA EXIT';
+                      boxWidth = 48;
+                    }
+
+                    const clampedX = Math.max(
+                      padLeft + boxWidth / 2 + 2,
+                      Math.min(width - padRight - boxWidth / 2 - 2, x)
+                    );
+
+                    return (
+                      <g key={`sig-${c.timestamp}-${sig.id}`}>
+                        {isBelow ? (
+                          <g>
+                            <polygon
+                              points={`${x},${markerY - 8} ${x - 5},${markerY + 2} ${x + 5},${markerY + 2}`}
+                              fill={badgeColor}
+                            />
+                            <rect
+                              x={clampedX - boxWidth / 2}
+                              y={markerY + 4}
+                              width={boxWidth}
+                              height={14}
+                              rx="3"
+                              fill={badgeColor}
+                            />
+                            <text
+                              x={clampedX}
+                              y={markerY + 13.5}
+                              textAnchor="middle"
+                              fill={textColor}
+                              fontSize="8"
+                              fontWeight="bold"
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              {labelText}
+                            </text>
+                          </g>
+                        ) : (
+                          <g>
+                            <polygon
+                              points={`${x},${markerY + 8} ${x - 5},${markerY - 2} ${x + 5},${markerY - 2}`}
+                              fill={badgeColor}
+                            />
+                            <rect
+                              x={clampedX - boxWidth / 2}
+                              y={markerY - 18}
+                              width={boxWidth}
+                              height={14}
+                              rx="3"
+                              fill={badgeColor}
+                            />
+                            <text
+                              x={clampedX}
+                              y={markerY - 8.5}
+                              textAnchor="middle"
+                              fill={textColor}
+                              fontSize="8"
+                              fontWeight="bold"
+                              fontFamily="JetBrains Mono, monospace"
+                            >
+                              {labelText}
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    );
+                  })}
+                </g>
+              );
+            })}
 
           {/* Линия текущей спотовой цены */}
           {lastCandle &&
@@ -2323,37 +2371,45 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 visibleCandles.map((c, idx) => {
                   const candleSignals = signalMap.get(c.timestamp);
                   if (!candleSignals || candleSignals.length === 0) return null;
-                  const sig = candleSignals[0];
                   const ind = visibleIndicators[idx];
-                  const dotColor =
-                    sig.type === 'OVERSOLD_BUY'
-                      ? '#38BDF8'
-                      : sig.type === 'OVERBOUGHT_SELL'
-                      ? '#F43F5E'
-                      : sig.type === 'LONG'
-                      ? '#3B82F6'
-                      : sig.type === 'SHORT'
-                      ? '#F59E0B'
-                      : sig.type === 'L EXIT'
-                      ? '#8B5CF6'
-                      : sig.type === 'KEA LONG'
-                      ? '#D946EF'
-                      : sig.type === 'KEA SHORT'
-                      ? '#EC4899'
-                      : sig.type === 'KEA EXIT'
-                      ? '#EAB308'
-                      : '#14B8A6';
-                  return (
-                    <circle
-                      key={`rsi-dot-${c.timestamp}`}
-                      cx={getX(idx)}
-                      cy={getOscY(ind.rsi)}
-                      r="4"
-                      fill={dotColor}
-                      stroke="#0B0E14"
-                      strokeWidth="1.5"
-                    />
-                  );
+                  const baseX = getX(idx);
+                  const baseY = getOscY(ind.rsi);
+
+                  return candleSignals.map((sig, sIdx) => {
+                    const offsetX =
+                      candleSignals.length > 1
+                        ? (sIdx - (candleSignals.length - 1) / 2) * 5
+                        : 0;
+                    const dotColor =
+                      sig.type === 'OVERSOLD_BUY'
+                        ? '#38BDF8'
+                        : sig.type === 'OVERBOUGHT_SELL'
+                        ? '#F43F5E'
+                        : sig.type === 'LONG'
+                        ? '#3B82F6'
+                        : sig.type === 'SHORT'
+                        ? '#F59E0B'
+                        : sig.type === 'L EXIT'
+                        ? '#8B5CF6'
+                        : sig.type === 'KEA LONG'
+                        ? '#D946EF'
+                        : sig.type === 'KEA SHORT'
+                        ? '#EC4899'
+                        : sig.type === 'KEA EXIT'
+                        ? '#EAB308'
+                        : '#14B8A6';
+                    return (
+                      <circle
+                        key={`rsi-dot-${c.timestamp}-${sig.id}`}
+                        cx={baseX + offsetX}
+                        cy={baseY}
+                        r="3.8"
+                        fill={dotColor}
+                        stroke="#0B0E14"
+                        strokeWidth="1.4"
+                      />
+                    );
+                  });
                 })}
             </g>
           )}

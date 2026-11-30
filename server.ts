@@ -31,7 +31,10 @@ import {
   computeLatest4hTrendInfo,
   Trend4hTimelinePoint,
 } from './src/math/trendFilter.ts';
-import { evaluateStrategyStats } from './src/math/strategyStats.ts';
+import {
+  evaluateStrategyStats,
+  mergeDbAndLive30mStats,
+} from './src/math/strategyStats.ts';
 import {
   detectRsiBbSignals,
   formatSignalTelegramMessage,
@@ -195,6 +198,25 @@ async function runSentSignalsCleanupIfNeeded(): Promise<void> {
   }
 }
 
+function normalizeMigratedKeaConfig(raw?: Partial<KeaConfig> | null): KeaConfig {
+  if (!raw) return { ...DEFAULT_KEA_CONFIG };
+  // Если в БД остались старые дефолтные параметры v1 (до апгрейда KEA-30m v2), обновляем их на v2
+  const isLegacyV1Default =
+    raw.erImpulseThreshold === 0.32 &&
+    raw.zScoreEntry === 2.1 &&
+    raw.atrStopMult === 1.35;
+  if (isLegacyV1Default) {
+    return {
+      ...DEFAULT_KEA_CONFIG,
+      enabled: raw.enabled ?? true,
+      use4hTrendFilter: raw.use4hTrendFilter ?? true,
+      enableImpulseMode: raw.enableImpulseMode ?? true,
+      enableRevertMode: raw.enableRevertMode ?? true,
+    };
+  }
+  return { ...DEFAULT_KEA_CONFIG, ...raw };
+}
+
 function rememberSignalId(signalId: string): void {
   if (!sentSet.has(signalId)) {
     sentSet.add(signalId);
@@ -203,6 +225,11 @@ function rememberSignalId(signalId: string): void {
       botState.sentSignalIds = botState.sentSignalIds.slice(-300);
     }
   }
+}
+
+function forgetSignalId(signalId: string): void {
+  sentSet.delete(signalId);
+  botState.sentSignalIds = botState.sentSignalIds.filter((id) => id !== signalId);
 }
 
 async function hydrateStateFromDbOnce(): Promise<void> {
@@ -220,7 +247,7 @@ async function hydrateStateFromDbOnce(): Promise<void> {
         timeframe: latestCfg.timeframe,
         strategyConfig: { ...botState.strategyConfig, ...latestCfg.strategyConfig },
         bjConfig: { ...botState.bjConfig, ...latestCfg.bjConfig },
-        keaConfig: { ...botState.keaConfig, ...(latestCfg.keaConfig || {}) },
+        keaConfig: normalizeMigratedKeaConfig(latestCfg.keaConfig),
         telegramConfig: {
           ...botState.telegramConfig,
           ...latestCfg.telegramConfig,
@@ -255,7 +282,7 @@ async function sync30mTradesToPostgres(): Promise<void> {
     for (const asset of CRYPTO_ASSETS) {
       try {
         const [market30m, trend4h] = await Promise.all([
-          fetchHistoricalCandles(exchange, '30m', 180, asset.symbol),
+          fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
           getCached4hTrend(asset.symbol, exchange),
         ]);
         const candles = market30m.candles;
@@ -317,6 +344,55 @@ async function sync30mTradesToPostgres(): Promise<void> {
   }
 }
 
+async function computeReconciledPairStats30m(
+  symbol: CryptoSymbol,
+  dbEntry?: Symbol30mStatsBundle
+): Promise<Symbol30mStatsBundle> {
+  const [market30m, trend4h] = await Promise.all([
+    fetchHistoricalCandles(botState.exchange, '30m', 220, symbol),
+    getCached4hTrend(symbol, botState.exchange),
+  ]);
+  const candles = market30m.candles;
+  const liveWindowStartTs = candles.length > 0 ? candles[0].timestamp : 0;
+
+  const liveRsi = evaluateStrategyStats(
+    candles,
+    botState.strategyConfig,
+    botState.bjConfig,
+    symbol,
+    'rsi_bb',
+    '30m',
+    trend4h.timeline,
+    botState.keaConfig
+  );
+  const liveBj = evaluateStrategyStats(
+    candles,
+    botState.strategyConfig,
+    botState.bjConfig,
+    symbol,
+    'bj_bot',
+    '30m',
+    trend4h.timeline,
+    botState.keaConfig
+  );
+  const liveKea = evaluateStrategyStats(
+    candles,
+    botState.strategyConfig,
+    botState.bjConfig,
+    symbol,
+    'kea_alpha',
+    '30m',
+    trend4h.timeline,
+    botState.keaConfig
+  );
+
+  return {
+    rsi_bb: mergeDbAndLive30mStats(dbEntry?.rsi_bb, liveRsi, liveWindowStartTs),
+    bj_bot: mergeDbAndLive30mStats(dbEntry?.bj_bot, liveBj, liveWindowStartTs),
+    kea_alpha: mergeDbAndLive30mStats(dbEntry?.kea_alpha, liveKea, liveWindowStartTs),
+  };
+}
+
 async function getCachedAll30mStats(): Promise<
   Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
 > {
@@ -324,10 +400,28 @@ async function getCachedAll30mStats(): Promise<
     return cachedStats30m.data;
   }
 
-  let data = await getAll30mStatsFromDb();
-  if (Object.keys(data).length === 0) {
-    await sync30mTradesToPostgres();
-    data = await getAll30mStatsFromDb();
+  let dbData: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
+  if (isDatabaseConfigured()) {
+    dbData = await getAll30mStatsFromDb();
+    if (Object.keys(dbData).length === 0) {
+      await sync30mTradesToPostgres();
+      dbData = await getAll30mStatsFromDb();
+    }
+  }
+
+  const reconciledEntries = await Promise.all(
+    CRYPTO_ASSETS.map(async (asset) => {
+      const reconciled = await computeReconciledPairStats30m(
+        asset.symbol,
+        dbData[asset.symbol]
+      );
+      return [asset.symbol, reconciled] as const;
+    })
+  );
+
+  const data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
+  for (const [sym, bundle] of reconciledEntries) {
+    data[sym] = bundle;
   }
 
   cachedStats30m = { updatedAt: Date.now(), data };
@@ -368,7 +462,7 @@ async function runServerMarketScan(): Promise<void> {
     for (const asset of CRYPTO_ASSETS) {
       try {
         const [market, trend4h] = await Promise.all([
-          fetchHistoricalCandles(exchange, timeframe, 160, asset.symbol),
+          fetchHistoricalCandles(exchange, timeframe, 220, asset.symbol),
           getCached4hTrend(asset.symbol, exchange),
         ]);
         const cList = market.candles;
@@ -379,11 +473,14 @@ async function runServerMarketScan(): Promise<void> {
           bbPeriod: strategyConfig.bbPeriod,
           bbStdDev: strategyConfig.bbStdDev,
         }).indicators;
+        if (indList.length < 2) continue;
 
+        // Сигналы входа/выхода проверяем строго по последней ЗАКРЫТОЙ свече (length - 2), чтобы исключить ложные алерты внутри незакрытого бара
+        const lastClosedC = cList[cList.length - 2];
         const lastC = cList[cList.length - 1];
         const lastI = indList[indList.length - 1];
 
-        // 1. Проверка стратегии №1: RSI + Полосы Боллинджера (с подтверждением разворота, без спама)
+        // 1. Проверка стратегии №1: RSI + Полосы Боллинджера (по закрытой свече)
         if (strategyConfig.enabled) {
           const rsiSignals = detectRsiBbSignals(
             cList,
@@ -398,7 +495,7 @@ async function runServerMarketScan(): Promise<void> {
             }
           );
           const latestRsiSig = rsiSignals.find(
-            (s) => s.candleTimestamp === lastC.timestamp
+            (s) => s.candleTimestamp === lastClosedC.timestamp
           );
           if (
             latestRsiSig &&
@@ -419,14 +516,14 @@ async function runServerMarketScan(): Promise<void> {
             );
             const res = await sendTelegramAlert(telegramConfig, msg);
             if (!res.ok) {
-              sentSet.delete(latestRsiSig.id);
+              forgetSignalId(latestRsiSig.id);
             } else {
               await markSignalSentInDb(signalEvent).catch(() => {});
             }
           }
         }
 
-        // 2. Проверка стратегии №2: Bj Bot (с фильтром флэта, 4h EMA 200, рейтингом и безубытком +50%)
+        // 2. Проверка стратегии №2: Bj Bot (сигналы по закрытой свече + безубыток +50% live)
         if (bjConfig.enabled) {
           const bjData = computeBjBotSeries(
             cList,
@@ -442,7 +539,7 @@ async function runServerMarketScan(): Promise<void> {
           if (bjData.bars.length > 0) {
             const lastBjBar = bjData.bars[bjData.bars.length - 1];
             const latestBjSig = bjData.signals.find(
-              (s) => s.candleTimestamp === lastC.timestamp
+              (s) => s.candleTimestamp === lastClosedC.timestamp
             );
 
             if (
@@ -464,7 +561,7 @@ async function runServerMarketScan(): Promise<void> {
               );
               const res = await sendTelegramAlert(telegramConfig, msg);
               if (!res.ok) {
-                sentSet.delete(latestBjSig.id);
+                forgetSignalId(latestBjSig.id);
               } else {
                 await markSignalSentInDb(signalEvent).catch(() => {});
               }
@@ -508,7 +605,7 @@ async function runServerMarketScan(): Promise<void> {
                 );
                 const res = await sendTelegramAlert(telegramConfig, beMsg);
                 if (!res.ok) {
-                  sentSet.delete(beId);
+                  forgetSignalId(beId);
                 } else {
                   await markSignalSentInDb(beEvent).catch(() => {});
                 }
@@ -517,7 +614,7 @@ async function runServerMarketScan(): Promise<void> {
           }
         }
 
-        // 3. Проверка стратегии №3: KEA-30m (Kalman-Entropy Alpha)
+        // 3. Проверка стратегии №3: KEA-30m (сигналы по закрытой свече)
         if (keaConfig.enabled) {
           const keaData = computeKeaAlphaSeries(
             cList,
@@ -532,7 +629,7 @@ async function runServerMarketScan(): Promise<void> {
             }
           );
           const latestKeaSig = keaData.signals.find(
-            (s) => s.candleTimestamp === lastC.timestamp
+            (s) => s.candleTimestamp === lastClosedC.timestamp
           );
           if (
             latestKeaSig &&
@@ -553,7 +650,7 @@ async function runServerMarketScan(): Promise<void> {
             );
             const res = await sendTelegramAlert(telegramConfig, msg);
             if (!res.ok) {
-              sentSet.delete(latestKeaSig.id);
+              forgetSignalId(latestKeaSig.id);
             } else {
               await markSignalSentInDb(signalEvent).catch(() => {});
             }
@@ -634,7 +731,7 @@ async function startServer() {
           timeframe: userCfg.timeframe,
           strategyConfig: { ...botState.strategyConfig, ...userCfg.strategyConfig },
           bjConfig: { ...botState.bjConfig, ...userCfg.bjConfig },
-          keaConfig: { ...botState.keaConfig, ...(userCfg.keaConfig || {}) },
+          keaConfig: normalizeMigratedKeaConfig(userCfg.keaConfig),
           telegramConfig: { ...botState.telegramConfig, ...userCfg.telegramConfig },
         };
       }
@@ -660,31 +757,38 @@ async function startServer() {
     try {
       const uid = req.user?.uid;
       const body = req.body || {};
-      if (body.exchange) botState.exchange = body.exchange;
+      botState.exchange = 'binance';
       if (body.timeframe) botState.timeframe = body.timeframe;
+      let statsConfigChanged = false;
       if (body.strategyConfig) {
         botState.strategyConfig = {
           ...botState.strategyConfig,
           ...body.strategyConfig,
         };
+        statsConfigChanged = true;
       }
       if (body.bjConfig) {
         botState.bjConfig = {
           ...botState.bjConfig,
           ...body.bjConfig,
         };
+        statsConfigChanged = true;
       }
       if (body.keaConfig) {
         botState.keaConfig = {
           ...botState.keaConfig,
           ...body.keaConfig,
         };
+        statsConfigChanged = true;
       }
       if (body.telegramConfig) {
         botState.telegramConfig = {
           ...botState.telegramConfig,
           ...body.telegramConfig,
         };
+      }
+      if (statsConfigChanged) {
+        cachedStats30m = null;
       }
 
       if (uid) {
@@ -800,158 +904,62 @@ async function startServer() {
             {
               getPairStats30m: async (sym) => {
                 if (isDatabaseConfigured()) {
-                  let pair = await getPairStats30mFromDb(sym);
+                  let dbPair = await getPairStats30mFromDb(sym);
                   if (
-                    pair.rsi_bb.totalTrades === 0 &&
-                    pair.bj_bot.totalTrades === 0 &&
-                    pair.kea_alpha.totalTrades === 0
+                    dbPair.rsi_bb.totalTrades === 0 &&
+                    dbPair.bj_bot.totalTrades === 0 &&
+                    dbPair.kea_alpha.totalTrades === 0
                   ) {
                     await sync30mTradesToPostgres();
-                    pair = await getPairStats30mFromDb(sym);
+                    dbPair = await getPairStats30mFromDb(sym);
                   }
-                  if (pair.kea_alpha.totalTrades === 0) {
-                    const [market30m, trend4h] = await Promise.all([
-                      fetchHistoricalCandles(botState.exchange, '30m', 220, sym),
-                      getCached4hTrend(sym, botState.exchange),
-                    ]);
-                    pair = {
-                      ...pair,
-                      kea_alpha: evaluateStrategyStats(
-                        market30m.candles,
-                        botState.strategyConfig,
-                        botState.bjConfig,
-                        sym,
-                        'kea_alpha',
-                        '30m',
-                        trend4h.timeline,
-                        botState.keaConfig
-                      ),
-                    };
-                  }
-                  return pair;
+                  return computeReconciledPairStats30m(sym, dbPair);
                 }
-                const [market30m, trend4h] = await Promise.all([
-                  fetchHistoricalCandles(botState.exchange, '30m', 220, sym),
-                  getCached4hTrend(sym, botState.exchange),
-                ]);
-                return {
-                  rsi_bb: evaluateStrategyStats(
-                    market30m.candles,
-                    botState.strategyConfig,
-                    botState.bjConfig,
-                    sym,
-                    'rsi_bb',
-                    '30m',
-                    trend4h.timeline,
-                    botState.keaConfig
-                  ),
-                  bj_bot: evaluateStrategyStats(
-                    market30m.candles,
-                    botState.strategyConfig,
-                    botState.bjConfig,
-                    sym,
-                    'bj_bot',
-                    '30m',
-                    trend4h.timeline,
-                    botState.keaConfig
-                  ),
-                  kea_alpha: evaluateStrategyStats(
-                    market30m.candles,
-                    botState.strategyConfig,
-                    botState.bjConfig,
-                    sym,
-                    'kea_alpha',
-                    '30m',
-                    trend4h.timeline,
-                    botState.keaConfig
-                  ),
-                };
+                return computeReconciledPairStats30m(sym);
               },
               getAllSummary30m: async () => {
-                if (isDatabaseConfigured()) {
-                  const all = await getCachedAll30mStats();
-                  return CRYPTO_ASSETS.map((a) => {
-                    const entry = all[a.symbol];
-                    return {
-                      rsi:
-                        entry?.rsi_bb ||
-                        evaluateStrategyStats(
-                          [],
-                          botState.strategyConfig,
-                          botState.bjConfig,
-                          a.symbol,
-                          'rsi_bb',
-                          '30m',
-                          undefined,
-                          botState.keaConfig
-                        ),
-                      bj:
-                        entry?.bj_bot ||
-                        evaluateStrategyStats(
-                          [],
-                          botState.strategyConfig,
-                          botState.bjConfig,
-                          a.symbol,
-                          'bj_bot',
-                          '30m',
-                          undefined,
-                          botState.keaConfig
-                        ),
-                      kea:
-                        entry?.kea_alpha ||
-                        evaluateStrategyStats(
-                          [],
-                          botState.strategyConfig,
-                          botState.bjConfig,
-                          a.symbol,
-                          'kea_alpha',
-                          '30m',
-                          undefined,
-                          botState.keaConfig
-                        ),
-                    };
-                  });
-                }
-                return Promise.all(
-                  CRYPTO_ASSETS.map(async (asset) => {
-                    const [m30, t4h] = await Promise.all([
-                      fetchHistoricalCandles(botState.exchange, '30m', 180, asset.symbol),
-                      getCached4hTrend(asset.symbol, botState.exchange),
-                    ]);
-                    return {
-                      rsi: evaluateStrategyStats(
-                        m30.candles,
+                const all = await getCachedAll30mStats();
+                return CRYPTO_ASSETS.map((a) => {
+                  const entry = all[a.symbol];
+                  return {
+                    rsi:
+                      entry?.rsi_bb ||
+                      evaluateStrategyStats(
+                        [],
                         botState.strategyConfig,
                         botState.bjConfig,
-                        asset.symbol,
+                        a.symbol,
                         'rsi_bb',
                         '30m',
-                        t4h.timeline,
+                        undefined,
                         botState.keaConfig
                       ),
-                      bj: evaluateStrategyStats(
-                        m30.candles,
+                    bj:
+                      entry?.bj_bot ||
+                      evaluateStrategyStats(
+                        [],
                         botState.strategyConfig,
                         botState.bjConfig,
-                        asset.symbol,
+                        a.symbol,
                         'bj_bot',
                         '30m',
-                        t4h.timeline,
+                        undefined,
                         botState.keaConfig
                       ),
-                      kea: evaluateStrategyStats(
-                        m30.candles,
+                    kea:
+                      entry?.kea_alpha ||
+                      evaluateStrategyStats(
+                        [],
                         botState.strategyConfig,
                         botState.bjConfig,
-                        asset.symbol,
+                        a.symbol,
                         'kea_alpha',
                         '30m',
-                        t4h.timeline,
+                        undefined,
                         botState.keaConfig
                       ),
-                    };
-                  })
-                );
+                  };
+                });
               },
               getMarketOverview4h: async () => {
                 return Promise.all(

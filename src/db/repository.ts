@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { and, desc, eq, lt } from 'drizzle-orm';
+import { and, desc, eq, like, lt } from 'drizzle-orm';
 import { db, isDatabaseConfigured } from './index.ts';
 import { botConfigs, sentSignals, trades } from './schema.ts';
 import {
@@ -98,7 +98,7 @@ function summarizeTradeRows(
     profitFactor,
     bestTradePercent,
     worstTradePercent,
-    trades: mappedTrades.slice(0, 50),
+    trades: mappedTrades.slice(0, 150),
   };
 }
 
@@ -199,9 +199,12 @@ export async function upsertUserBotConfig(
 export async function saveCompletedTrades30m(
   records: CompletedTradeRecord[]
 ): Promise<void> {
-  if (!isDatabaseConfigured() || records.length === 0) return;
+  const validRecords = records.filter(
+    (t) => !(t.strategyId === 'kea_alpha' && !t.id.startsWith('kea2-'))
+  );
+  if (!isDatabaseConfigured() || validRecords.length === 0) return;
   try {
-    const values = records.map((t) => ({
+    const values = validRecords.map((t) => ({
       tradeKey: t.id,
       symbol: t.symbol,
       baseAsset: t.baseAsset,
@@ -252,6 +255,9 @@ export async function getAll30mStatsFromDb(): Promise<
 
     const grouped: Record<string, (typeof trades.$inferSelect)[]> = {};
     for (const r of rows) {
+      if (r.strategyId === 'kea_alpha' && !r.tradeKey.startsWith('kea2-')) {
+        continue;
+      }
       const key = `${r.symbol}:${r.strategyId}`;
       if (!grouped[key]) grouped[key] = [];
       grouped[key].push(r);
@@ -324,7 +330,8 @@ export async function getPairStats30mFromDb(
           and(
             eq(trades.symbol, symbol),
             eq(trades.strategyId, 'kea_alpha'),
-            eq(trades.timeframe, '30m')
+            eq(trades.timeframe, '30m'),
+            like(trades.tradeKey, 'kea2-%')
           )
         )
         .orderBy(desc(trades.exitTimestamp))

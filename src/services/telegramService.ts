@@ -23,6 +23,7 @@ import { DEFAULT_KEA_CONFIG } from '../math/keaAlpha';
 import { fetchHistoricalCandles } from './exchangeService';
 import { computeIndicators } from '../math/indicators';
 import {
+  build4hTrendTimeline,
   computeConfluenceScore,
   computeLatest4hTrendInfo,
   computeVolumeRatio,
@@ -315,6 +316,19 @@ export function formatSignalTelegramMessage(
       : '';
 
   if (signal.strategyName === 'KEA-30m') {
+    const isExit = signal.type === 'KEA EXIT';
+    const isShortExit =
+      isExit &&
+      signal.targetPrice !== undefined &&
+      signal.entryPrice !== undefined &&
+      signal.targetPrice < signal.entryPrice;
+    const realizedPnlPct =
+      isExit && signal.entryPrice && signal.entryPrice > 0
+        ? isShortExit
+          ? ((signal.entryPrice - signal.price) / signal.entryPrice) * 100
+          : ((signal.price - signal.entryPrice) / signal.entryPrice) * 100
+        : null;
+
     const titleMap: Record<string, string> = {
       'KEA LONG': `🟣 <b>KEA-30m · ${signal.baseAsset}/USDT — LONG</b>`,
       'KEA SHORT': `🩷 <b>KEA-30m · ${signal.baseAsset}/USDT — SHORT</b>`,
@@ -338,11 +352,21 @@ export function formatSignalTelegramMessage(
       '',
       `📌 <b>Пара:</b> ${signal.baseAsset}/USDT · ${signal.timeframe} (${exLabel})`,
       `🧠 <b>Режим:</b> ${modeLabel}`,
-      `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
-      signal.targetPrice
+      isExit
+        ? `💰 <b>Цена выхода:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`
+        : `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
+      isExit && signal.entryPrice
+        ? `📌 <b>Цена входа была:</b> $${formatCryptoPrice(signal.entryPrice, signal.symbol)}`
+        : '',
+      realizedPnlPct !== null
+        ? `${realizedPnlPct >= 0 ? '✅' : '❌'} <b>Итог сделки:</b> <b>${
+            realizedPnlPct >= 0 ? '+' : ''
+          }${realizedPnlPct.toFixed(2)}%</b>`
+        : '',
+      !isExit && signal.targetPrice
         ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}${formatLevelPct(signal.targetPrice)}`
         : '',
-      signal.stopPrice
+      !isExit && signal.stopPrice
         ? `🛑 <b>Stop Loss:</b> $${formatCryptoPrice(signal.stopPrice, signal.symbol)}${formatLevelPct(signal.stopPrice)}`
         : '',
       '',
@@ -356,6 +380,15 @@ export function formatSignalTelegramMessage(
   }
 
   if (signal.strategyName === 'Bj Bot') {
+    const isExit = signal.type === 'L EXIT' || signal.type === 'S EXIT';
+    const isShortExit = signal.type === 'S EXIT';
+    const realizedPnlPct =
+      isExit && signal.entryPrice && signal.entryPrice > 0
+        ? isShortExit
+          ? ((signal.entryPrice - signal.price) / signal.entryPrice) * 100
+          : ((signal.price - signal.entryPrice) / signal.entryPrice) * 100
+        : null;
+
     const titleMap: Record<string, string> = {
       LONG: `🔵 <b>BJ BOT · ${signal.baseAsset}/USDT — LONG</b>`,
       SHORT: `🟠 <b>BJ BOT · ${signal.baseAsset}/USDT — SHORT</b>`,
@@ -373,11 +406,21 @@ export function formatSignalTelegramMessage(
       scoreLine,
       '',
       `📌 <b>Пара:</b> ${signal.baseAsset}/USDT · ${signal.timeframe} (${exLabel})`,
-      `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
-      signal.targetPrice
+      isExit
+        ? `💰 <b>Цена выхода:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`
+        : `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
+      isExit && signal.entryPrice
+        ? `📌 <b>Цена входа была:</b> $${formatCryptoPrice(signal.entryPrice, signal.symbol)}`
+        : '',
+      realizedPnlPct !== null
+        ? `${realizedPnlPct >= 0 ? '✅' : '❌'} <b>Итог сделки:</b> <b>${
+            realizedPnlPct >= 0 ? '+' : ''
+          }${realizedPnlPct.toFixed(2)}%</b>`
+        : '',
+      !isExit && signal.targetPrice
         ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}${formatLevelPct(signal.targetPrice)}`
         : '',
-      signal.stopPrice
+      !isExit && signal.stopPrice
         ? `🛑 <b>Stop Loss:</b> $${formatCryptoPrice(signal.stopPrice, signal.symbol)}${formatLevelPct(signal.stopPrice)}`
         : '',
       '',
@@ -809,7 +852,11 @@ async function buildTopPairsMessageAndKeyboard(
     ? await statsProvider.getAllSummary30m()
     : await Promise.all(
         CRYPTO_ASSETS.map(async (asset) => {
-          const market30m = await fetchHistoricalCandles(exchange, '30m', 180, asset.symbol);
+          const [market30m, market4h] = await Promise.all([
+            fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
+            fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+          ]);
+          const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
           return {
             rsi: evaluateStrategyStats(
               market30m.candles,
@@ -818,7 +865,7 @@ async function buildTopPairsMessageAndKeyboard(
               asset.symbol,
               'rsi_bb',
               '30m',
-              undefined,
+              trend4hTimeline,
               keaConfig
             ),
             bj: evaluateStrategyStats(
@@ -828,7 +875,7 @@ async function buildTopPairsMessageAndKeyboard(
               asset.symbol,
               'bj_bot',
               '30m',
-              undefined,
+              trend4hTimeline,
               keaConfig
             ),
             kea: evaluateStrategyStats(
@@ -838,7 +885,7 @@ async function buildTopPairsMessageAndKeyboard(
               asset.symbol,
               'kea_alpha',
               '30m',
-              undefined,
+              trend4hTimeline,
               keaConfig
             ),
           };
@@ -1037,7 +1084,11 @@ export async function processTelegramBotUpdate(
         if (pair.kea_alpha) {
           keaStats = pair.kea_alpha;
         } else {
-          const market30m = await fetchHistoricalCandles(exchange, '30m', 220, asset.symbol);
+          const [market30m, market4h] = await Promise.all([
+            fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
+            fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+          ]);
+          const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
           keaStats = evaluateStrategyStats(
             market30m.candles,
             strategyConfig,
@@ -1045,12 +1096,16 @@ export async function processTelegramBotUpdate(
             asset.symbol,
             'kea_alpha',
             '30m',
-            undefined,
+            trend4hTimeline,
             keaConfig
           );
         }
       } else {
-        const market30m = await fetchHistoricalCandles(exchange, '30m', 220, asset.symbol);
+        const [market30m, market4h] = await Promise.all([
+          fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
+          fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+        ]);
+        const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
         rsiStats = evaluateStrategyStats(
           market30m.candles,
           strategyConfig,
@@ -1058,7 +1113,7 @@ export async function processTelegramBotUpdate(
           asset.symbol,
           'rsi_bb',
           '30m',
-          undefined,
+          trend4hTimeline,
           keaConfig
         );
         bjStats = evaluateStrategyStats(
@@ -1068,7 +1123,7 @@ export async function processTelegramBotUpdate(
           asset.symbol,
           'bj_bot',
           '30m',
-          undefined,
+          trend4hTimeline,
           keaConfig
         );
         keaStats = evaluateStrategyStats(
@@ -1078,7 +1133,7 @@ export async function processTelegramBotUpdate(
           asset.symbol,
           'kea_alpha',
           '30m',
-          undefined,
+          trend4hTimeline,
           keaConfig
         );
       }
@@ -1107,12 +1162,11 @@ export async function processTelegramBotUpdate(
         ? await statsProvider.getAllSummary30m()
         : await Promise.all(
             CRYPTO_ASSETS.map(async (asset) => {
-              const market30m = await fetchHistoricalCandles(
-                exchange,
-                '30m',
-                180,
-                asset.symbol
-              );
+              const [market30m, market4h] = await Promise.all([
+                fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
+                fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+              ]);
+              const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
               const rsi = evaluateStrategyStats(
                 market30m.candles,
                 strategyConfig,
@@ -1120,7 +1174,7 @@ export async function processTelegramBotUpdate(
                 asset.symbol,
                 'rsi_bb',
                 '30m',
-                undefined,
+                trend4hTimeline,
                 keaConfig
               );
               const bj = evaluateStrategyStats(
@@ -1130,7 +1184,7 @@ export async function processTelegramBotUpdate(
                 asset.symbol,
                 'bj_bot',
                 '30m',
-                undefined,
+                trend4hTimeline,
                 keaConfig
               );
               const kea = evaluateStrategyStats(
@@ -1140,7 +1194,7 @@ export async function processTelegramBotUpdate(
                 asset.symbol,
                 'kea_alpha',
                 '30m',
-                undefined,
+                trend4hTimeline,
                 keaConfig
               );
               return { rsi, bj, kea };

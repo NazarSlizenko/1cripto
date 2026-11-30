@@ -84,6 +84,43 @@ function buildPairStatsSummary(
 }
 
 /**
+ * Объединяет архивные сделки из PostgreSQL (старше текущего окна свечей)
+ * с актуальным расчетом по текущим настройкам стратегий на свежих 30м свечах.
+ */
+export function mergeDbAndLive30mStats(
+  dbStats: StrategyPairStats | undefined,
+  liveStats: StrategyPairStats,
+  liveWindowStartTs: number
+): StrategyPairStats {
+  if (!dbStats || dbStats.trades.length === 0) {
+    return liveStats;
+  }
+
+  const liveById = new Set(liveStats.trades.map((t) => t.id));
+  const historicalTrades = dbStats.trades.filter(
+    (t) =>
+      !liveById.has(t.id) &&
+      (liveWindowStartTs <= 0 || t.exitTimestamp < liveWindowStartTs)
+  );
+
+  if (historicalTrades.length === 0) {
+    return liveStats;
+  }
+
+  // Объединяем: свежие сделки сверху, затем сортируем от старых к новым для buildPairStatsSummary
+  const combinedChronological = [...liveStats.trades, ...historicalTrades].sort(
+    (a, b) => a.exitTimestamp - b.exitTimestamp
+  );
+
+  return buildPairStatsSummary(
+    liveStats.symbol,
+    liveStats.strategyId,
+    liveStats.timeframe,
+    combinedChronological
+  );
+}
+
+/**
  * Расчет статистики успешности сделок для Стратегии №1: RSI + Полосы Боллинджера (30m)
  */
 export function evaluateRsiBbStats30m(

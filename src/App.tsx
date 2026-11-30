@@ -42,6 +42,7 @@ import {
   evaluateStrategyStats,
   formatTelegramBothStrategiesReport,
   formatTelegramStrategyStatsReport,
+  mergeDbAndLive30mStats,
 } from './math/strategyStats';
 import {
   buildStatsResultInlineKeyboard,
@@ -60,7 +61,7 @@ const TREND_4H_INTERVAL_MS = 45 * 60 * 1000;
 const STORAGE_KEY_TG = 'quantbtc_telegram_config_v1';
 const STORAGE_KEY_STRATEGY = 'quantbtc_rsibb_strategy_v2';
 const STORAGE_KEY_BJBOT = 'quantbtc_bjbot_config_v1';
-const STORAGE_KEY_KEA = 'quantbtc_kea_config_v1';
+const STORAGE_KEY_KEA = 'quantbtc_kea_config_v2';
 
 const DEFAULT_STRATEGY_CONFIG: RsiBbStrategyConfig = {
   enabled: true,
@@ -279,7 +280,7 @@ export default function App() {
     return () => unsubscribe();
   }, [fetchServerStats30m]);
 
-  // Периодическое обновление накопленной 30m статистики из бэкенда раз в 60 сек
+  // Периодическое обновление накопленной 30m статистики и статусов отправки в ТГ из бэкенда раз в 20 сек
   useEffect(() => {
     if (!authUser) return;
     const timer = setInterval(async () => {
@@ -287,10 +288,28 @@ export default function App() {
         const token = await authUser.getIdToken();
         idTokenRef.current = token;
         await fetchServerStats30m(token);
+        const stateRes = await fetch('/api/bot/state', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (stateRes.ok) {
+          const data = await stateRes.json();
+          if (Array.isArray(data.sentSignalIds)) {
+            let changed = false;
+            for (const id of data.sentSignalIds as string[]) {
+              if (!sentSignalIdsRef.current.has(id)) {
+                sentSignalIdsRef.current.add(id);
+                changed = true;
+              }
+            }
+            if (changed) {
+              setSentSignalIds(Array.from(sentSignalIdsRef.current));
+            }
+          }
+        }
       } catch {
         // ignore
       }
-    }, 60000);
+    }, 20000);
     return () => clearInterval(timer);
   }, [authUser, fetchServerStats30m]);
 
@@ -573,19 +592,11 @@ export default function App() {
           keaConfig
         );
 
+        const liveWindowStartTs = c30[0].timestamp;
         result[asset.symbol] = {
-          rsi_bb:
-            dbEntry?.rsi_bb && dbEntry.rsi_bb.totalTrades >= liveRsi.totalTrades
-              ? dbEntry.rsi_bb
-              : liveRsi,
-          bj_bot:
-            dbEntry?.bj_bot && dbEntry.bj_bot.totalTrades >= liveBj.totalTrades
-              ? dbEntry.bj_bot
-              : liveBj,
-          kea_alpha:
-            dbEntry?.kea_alpha && dbEntry.kea_alpha.totalTrades >= liveKea.totalTrades
-              ? dbEntry.kea_alpha
-              : liveKea,
+          rsi_bb: mergeDbAndLive30mStats(dbEntry?.rsi_bb, liveRsi, liveWindowStartTs),
+          bj_bot: mergeDbAndLive30mStats(dbEntry?.bj_bot, liveBj, liveWindowStartTs),
+          kea_alpha: mergeDbAndLive30mStats(dbEntry?.kea_alpha, liveKea, liveWindowStartTs),
         };
       } else if (dbEntry) {
         result[asset.symbol] = {
@@ -768,7 +779,7 @@ export default function App() {
           const data = await fetchHistoricalCandles(
             exchange,
             timeframe,
-            140,
+            220,
             asset.symbol
           );
           return { sym: asset.symbol, candles: data.candles };
@@ -798,7 +809,7 @@ export default function App() {
             const data30 = await fetchHistoricalCandles(
               exchange,
               '30m',
-              180,
+              220,
               asset.symbol
             );
             return { sym: asset.symbol, candles: data30.candles };
@@ -850,8 +861,12 @@ export default function App() {
     return () => clearInterval(timer);
   }, [sync4hTrendCandles]);
 
-  // Автоматическая отправка уведомлений в Telegram при появлении сигнала на ЛЮБОЙ криптовалюте
+  // Резервная отправка уведомлений из браузера (если серверный бэкенд не активен или пользователь не авторизован)
+  // Сигналы входа/выхода проверяются строго по последней ЗАКРЫТОЙ свече (length - 2), чтобы избежать ложных алертов на незакрытой свече.
   useEffect(() => {
+    if (hasServerBackend && authUser) {
+      return;
+    }
     if (
       !telegramConfig.autoNotify ||
       !telegramConfig.botToken.trim() ||
@@ -867,12 +882,13 @@ export default function App() {
       const cList = candlesBySymbol[asset.symbol];
       const indList = indicatorsBySymbol[asset.symbol];
       const bjData = bjDataBySymbol[asset.symbol];
-      if (!cList || !indList || cList.length === 0 || indList.length === 0) continue;
+      if (!cList || !indList || cList.length < 2 || indList.length < 2) continue;
 
+      const lastClosedC = cList[cList.length - 2];
       const lastC = cList[cList.length - 1];
       const lastI = indList[indList.length - 1];
 
-      // 1. Проверка сигнала RSI + BB (с подтверждением разворота, без спама)
+      // 1. Проверка сигнала RSI + BB по закрытой свече
       if (strategyConfig.enabled) {
         const rsiSignals = detectRsiBbSignals(
           cList,
@@ -886,7 +902,7 @@ export default function App() {
             minBbWidth: bjConfig.minBbWidth ?? 1.5,
           }
         );
-        const latestRsiSig = rsiSignals.find((s) => s.candleTimestamp === lastC.timestamp);
+        const latestRsiSig = rsiSignals.find((s) => s.candleTimestamp === lastClosedC.timestamp);
         if (
           latestRsiSig &&
           (latestRsiSig.confluenceScore ?? 1) >= minScore &&
@@ -907,24 +923,6 @@ export default function App() {
           sendTelegramAlert(telegramConfig, msg).then((res) => {
             if (res.ok) {
               setSentSignalIds((prev) => [...prev, latestRsiSig.id]);
-              const token = idTokenRef.current;
-              if (token) {
-                fetch('/api/bot/mark-sent', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({
-                    signalId: latestRsiSig.id,
-                    symbol: asset.symbol,
-                    strategyName: 'RSI+BB',
-                    signalType: latestRsiSig.type,
-                    price: latestRsiSig.price,
-                    candleTimestamp: lastC.timestamp,
-                  }),
-                }).catch(() => {});
-              }
               setTelegramFeedback({
                 type: 'success',
                 message: `Алерт ${asset.baseAsset}/USDT (RSI+BB · ${latestRsiSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
@@ -936,10 +934,10 @@ export default function App() {
         }
       }
 
-      // 2. Проверка сигнала Bj Bot + уведомления о безубытке (+50% до TP)
+      // 2. Проверка сигнала Bj Bot (закрытая свеча) + уведомления о безубытке (+50% до TP live)
       if (bjConfig.enabled && bjData && bjData.bars.length > 0) {
         const lastBjBar = bjData.bars[bjData.bars.length - 1];
-        const latestBjSig = bjData.signals.find((s) => s.candleTimestamp === lastC.timestamp);
+        const latestBjSig = bjData.signals.find((s) => s.candleTimestamp === lastClosedC.timestamp);
 
         if (
           latestBjSig &&
@@ -961,24 +959,6 @@ export default function App() {
           sendTelegramAlert(telegramConfig, msg).then((res) => {
             if (res.ok) {
               setSentSignalIds((prev) => [...prev, latestBjSig.id]);
-              const token = idTokenRef.current;
-              if (token) {
-                fetch('/api/bot/mark-sent', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({
-                    signalId: latestBjSig.id,
-                    symbol: asset.symbol,
-                    strategyName: 'Bj Bot',
-                    signalType: latestBjSig.type,
-                    price: latestBjSig.price,
-                    candleTimestamp: lastC.timestamp,
-                  }),
-                }).catch(() => {});
-              }
               setTelegramFeedback({
                 type: 'success',
                 message: `Алерт ${asset.baseAsset}/USDT (Bj Bot · ${latestBjSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
@@ -1027,24 +1007,6 @@ export default function App() {
             sendTelegramAlert(telegramConfig, beMsg).then((res) => {
               if (res.ok) {
                 setSentSignalIds((prev) => [...prev, beId]);
-                const token = idTokenRef.current;
-                if (token) {
-                  fetch('/api/bot/mark-sent', {
-                    method: 'POST',
-                    headers: {
-                      'Content-Type': 'application/json',
-                      Authorization: `Bearer ${token}`,
-                    },
-                    body: JSON.stringify({
-                      signalId: beId,
-                      symbol: asset.symbol,
-                      strategyName: 'Bj Bot',
-                      signalType: 'BREAKEVEN',
-                      price: lastC.close,
-                      candleTimestamp: lastC.timestamp,
-                    }),
-                  }).catch(() => {});
-                }
               } else {
                 sentSignalIdsRef.current.delete(beId);
               }
@@ -1053,10 +1015,10 @@ export default function App() {
         }
       }
 
-      // 3. Проверка сигнала KEA-30m (Kalman-Entropy Alpha)
+      // 3. Проверка сигнала KEA-30m по закрытой свече
       const keaData = keaDataBySymbol[asset.symbol];
       if (keaConfig.enabled && keaData && keaData.bars.length > 0) {
-        const latestKeaSig = keaData.signals.find((s) => s.candleTimestamp === lastC.timestamp);
+        const latestKeaSig = keaData.signals.find((s) => s.candleTimestamp === lastClosedC.timestamp);
         if (
           latestKeaSig &&
           (latestKeaSig.confluenceScore ?? 1) >= minScore &&
@@ -1077,24 +1039,6 @@ export default function App() {
           sendTelegramAlert(telegramConfig, msg).then((res) => {
             if (res.ok) {
               setSentSignalIds((prev) => [...prev, latestKeaSig.id]);
-              const token = idTokenRef.current;
-              if (token) {
-                fetch('/api/bot/mark-sent', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({
-                    signalId: latestKeaSig.id,
-                    symbol: asset.symbol,
-                    strategyName: 'KEA-30m',
-                    signalType: latestKeaSig.type,
-                    price: latestKeaSig.price,
-                    candleTimestamp: lastC.timestamp,
-                  }),
-                }).catch(() => {});
-              }
               setTelegramFeedback({
                 type: 'success',
                 message: `Алерт ${asset.baseAsset}/USDT (KEA-30m · ${latestKeaSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
@@ -1107,6 +1051,8 @@ export default function App() {
       }
     }
   }, [
+    hasServerBackend,
+    authUser,
     candlesBySymbol,
     indicatorsBySymbol,
     bjDataBySymbol,

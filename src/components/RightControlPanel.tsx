@@ -1013,50 +1013,56 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-white/[0.05] rounded-xl border border-white/[0.07] bg-[#0B0E14] max-h-[260px] overflow-y-auto text-xs font-mono tabular-nums">
-                {(currentSingleStats?.trades || []).slice(0, 20).map((t) => (
-                  <div
-                    key={t.id}
-                    className="py-2.5 px-3 flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                            t.direction === 'LONG'
-                              ? 'bg-emerald-500/15 text-emerald-400'
-                              : 'bg-rose-500/15 text-rose-400'
-                          }`}
-                        >
-                          {t.direction}
-                        </span>
-                        <span className="text-slate-200 font-medium">
-                          ${formatCryptoPrice(t.entryPrice, symbol)} → $
-                          {formatCryptoPrice(t.exitPrice, symbol)}
-                        </span>
-                        <span className="text-[10px] font-sans text-slate-400">
-                          ({t.exitReason})
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-500 mt-0.5">
-                        {new Date(t.exitTimestamp).toLocaleString('ru-RU', {
-                          day: '2-digit',
-                          month: '2-digit',
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </div>
-                    </div>
-
-                    <div
-                      className={`font-semibold shrink-0 ${
-                        t.isWin ? 'text-emerald-400' : 'text-rose-400'
-                      }`}
-                    >
-                      {t.pnlPercent >= 0 ? '+' : ''}
-                      {t.pnlPercent.toFixed(2)}%
-                    </div>
+                {(currentSingleStats?.trades || []).length === 0 ? (
+                  <div className="py-8 px-4 text-center font-sans text-xs text-slate-500">
+                    Для {assetInfo.baseAsset}/USDT по выбранной стратегии завершенных сделок пока нет.
                   </div>
-                ))}
+                ) : (
+                  (currentSingleStats?.trades || []).slice(0, 20).map((t) => (
+                    <div
+                      key={t.id}
+                      className="py-2.5 px-3 flex items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              t.direction === 'LONG'
+                                ? 'bg-emerald-500/15 text-emerald-400'
+                                : 'bg-rose-500/15 text-rose-400'
+                            }`}
+                          >
+                            {t.direction}
+                          </span>
+                          <span className="text-slate-200 font-medium">
+                            ${formatCryptoPrice(t.entryPrice, symbol)} → $
+                            {formatCryptoPrice(t.exitPrice, symbol)}
+                          </span>
+                          <span className="text-[10px] font-sans text-slate-400">
+                            ({t.exitReason})
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 mt-0.5">
+                          {new Date(t.exitTimestamp).toLocaleString('ru-RU', {
+                            day: '2-digit',
+                            month: '2-digit',
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </div>
+                      </div>
+
+                      <div
+                        className={`font-semibold shrink-0 ${
+                          t.isWin ? 'text-emerald-400' : 'text-rose-400'
+                        }`}
+                      >
+                        {t.pnlPercent >= 0 ? '+' : ''}
+                        {t.pnlPercent.toFixed(2)}%
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             )}
 
@@ -1325,13 +1331,31 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                       ? 'text-sky-400 font-medium'
                       : 'text-slate-500';
 
+                  const isExitSignal =
+                    sig.type === 'L EXIT' ||
+                    sig.type === 'S EXIT' ||
+                    sig.type === 'KEA EXIT';
+                  const isBeSignal = sig.type === 'BREAKEVEN';
+                  const isShortExit =
+                    sig.type === 'S EXIT' ||
+                    (sig.type === 'KEA EXIT' &&
+                      sig.targetPrice !== undefined &&
+                      sig.entryPrice !== undefined &&
+                      sig.targetPrice < sig.entryPrice);
+                  const exitPnlPct =
+                    isExitSignal && sig.entryPrice && sig.entryPrice > 0
+                      ? isShortExit
+                        ? ((sig.entryPrice - sig.price) / sig.entryPrice) * 100
+                        : ((sig.price - sig.entryPrice) / sig.entryPrice) * 100
+                      : null;
+
                   const refPrice = sig.entryPrice || sig.price;
                   const tpPct =
-                    sig.targetPrice && refPrice > 0
+                    !isExitSignal && sig.targetPrice && refPrice > 0
                       ? ((sig.targetPrice - refPrice) / refPrice) * 100
                       : null;
                   const slPct =
-                    sig.stopPrice && refPrice > 0
+                    !isExitSignal && sig.stopPrice && refPrice > 0
                       ? ((sig.stopPrice - refPrice) / refPrice) * 100
                       : null;
 
@@ -1361,35 +1385,54 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                             </span>
                           )}
                           <span className="text-slate-100 font-semibold">
-                            Вход ${formatCryptoPrice(sig.price, sig.symbol)}
+                            {isExitSignal ? 'Выход' : isBeSignal ? 'Цена' : 'Вход'} $
+                            {formatCryptoPrice(sig.price, sig.symbol)}
                           </span>
                         </div>
 
-                        {(sig.targetPrice || sig.stopPrice) && (
+                        {isExitSignal && sig.entryPrice ? (
                           <div className="flex items-center gap-2.5 flex-wrap text-[11px]">
-                            {sig.targetPrice && (
-                              <span className="text-emerald-400 font-medium">
-                                TP ${formatCryptoPrice(sig.targetPrice, sig.symbol)}
-                                {tpPct !== null && (
-                                  <span className="text-emerald-400/75 text-[10px] ml-0.5">
-                                    ({tpPct >= 0 ? '+' : ''}
-                                    {tpPct.toFixed(1)}%)
-                                  </span>
-                                )}
-                              </span>
-                            )}
-                            {sig.stopPrice && (
-                              <span className="text-rose-400 font-medium">
-                                SL ${formatCryptoPrice(sig.stopPrice, sig.symbol)}
-                                {slPct !== null && (
-                                  <span className="text-rose-400/75 text-[10px] ml-0.5">
-                                    ({slPct >= 0 ? '+' : ''}
-                                    {slPct.toFixed(1)}%)
-                                  </span>
-                                )}
+                            <span className="text-slate-400">
+                              Вход был ${formatCryptoPrice(sig.entryPrice, sig.symbol)}
+                            </span>
+                            {exitPnlPct !== null && (
+                              <span
+                                className={`font-semibold ${
+                                  exitPnlPct >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                Итог {exitPnlPct >= 0 ? '+' : ''}
+                                {exitPnlPct.toFixed(2)}%
                               </span>
                             )}
                           </div>
+                        ) : (
+                          (sig.targetPrice || sig.stopPrice) && (
+                            <div className="flex items-center gap-2.5 flex-wrap text-[11px]">
+                              {sig.targetPrice && (
+                                <span className="text-emerald-400 font-medium">
+                                  TP ${formatCryptoPrice(sig.targetPrice, sig.symbol)}
+                                  {tpPct !== null && (
+                                    <span className="text-emerald-400/75 text-[10px] ml-0.5">
+                                      ({tpPct >= 0 ? '+' : ''}
+                                      {tpPct.toFixed(1)}%)
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                              {sig.stopPrice && (
+                                <span className="text-rose-400 font-medium">
+                                  SL ${formatCryptoPrice(sig.stopPrice, sig.symbol)}
+                                  {slPct !== null && (
+                                    <span className="text-rose-400/75 text-[10px] ml-0.5">
+                                      ({slPct >= 0 ? '+' : ''}
+                                      {slPct.toFixed(1)}%)
+                                    </span>
+                                  )}
+                                </span>
+                              )}
+                            </div>
+                          )
                         )}
 
                         <div className="text-[10px] text-slate-500">
