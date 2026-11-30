@@ -47,7 +47,6 @@ import {
   cleanupOldSentSignals,
   getAll30mStatsFromDb,
   getLatestBotConfig,
-  getPairStats30mFromDb,
   getRecentSentSignalIds,
   getUserBotConfig,
   markSignalSentInDb,
@@ -64,8 +63,11 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const SERVER_SCAN_INTERVAL_MS = 15000;
-const STATS_SYNC_INTERVAL_MS = 5 * 60 * 1000;
-const STATS_CACHE_TTL_MS = 30000;
+const STATS_SYNC_INTERVAL_MS = 30 * 60 * 1000; // 30 мин (под таймфрейм 30m), пишем в БД только при появлении новых закрытых сделок
+const STATS_CACHE_TTL_MS = 60000; // 60 сек кэш живого расчета Binance в памяти сервера
+const DB_STATS_SNAPSHOT_TTL_MS = 6 * 60 * 60 * 1000; // 6 часов кэш архива сделок из PostgreSQL (не будим Neon зря)
+const DB_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
+const DB_ERROR_BACKOFF_MS = 2 * 60 * 1000;
 const TREND_4H_REFRESH_MS = 45 * 60 * 1000;
 const SENT_SIGNALS_CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
@@ -133,16 +135,49 @@ const defaultState: ServerBotState = {
 
 let botState: ServerBotState = { ...defaultState };
 const sentSet = new Set<string>();
+const persistedTradeIds = new Set<string>();
+const cachedUserConfigByUid = new Map<string, string>();
 let dbHydrated = false;
+let dbBackoffUntil = 0;
 let isScanning = false;
 let lastStatsSyncAt = 0;
 let isSyncingStats = false;
-let lastSentSignalsCleanupAt = 0;
+let lastSentSignalsCleanupAt = Date.now(); // не запускаем лишний DELETE сразу при старте
+
+let cachedDbStats30m: {
+  updatedAt: number;
+  data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
+} | null = null;
 
 let cachedStats30m: {
   updatedAt: number;
   data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
 } | null = null;
+
+function canUseDb(): boolean {
+  return isDatabaseConfigured() && Date.now() >= dbBackoffUntil;
+}
+
+function handleDbError(context: string, err: unknown): void {
+  const msg = String((err as any)?.cause?.message || (err as any)?.message || err || '');
+  const lower = msg.toLowerCase();
+  const isQuotaError =
+    lower.includes('allowance') ||
+    lower.includes('compute') ||
+    lower.includes('quota') ||
+    lower.includes('limit') ||
+    lower.includes('exceeded');
+  const waitMs = isQuotaError ? DB_QUOTA_BACKOFF_MS : DB_ERROR_BACKOFF_MS;
+  const wasActive = Date.now() >= dbBackoffUntil;
+  dbBackoffUntil = Date.now() + waitMs;
+  if (wasActive) {
+    console.warn(
+      `[DB] ${context}: ${msg || 'Database unavailable'} — пауза обращений к БД на ${Math.round(
+        waitMs / 60000
+      )} мин (работаем в памяти).`
+    );
+  }
+}
 
 const trend4hCache: Record<
   string,
@@ -188,13 +223,13 @@ async function getCached4hTrend(
 }
 
 async function runSentSignalsCleanupIfNeeded(): Promise<void> {
-  if (!isDatabaseConfigured()) return;
+  if (!canUseDb()) return;
   if (Date.now() - lastSentSignalsCleanupAt < SENT_SIGNALS_CLEANUP_INTERVAL_MS) return;
   lastSentSignalsCleanupAt = Date.now();
   try {
     await cleanupOldSentSignals(14);
-  } catch {
-    // ignore cleanup failure
+  } catch (err) {
+    handleDbError('cleanupOldSentSignals', err);
   }
 }
 
@@ -233,8 +268,7 @@ function forgetSignalId(signalId: string): void {
 }
 
 async function hydrateStateFromDbOnce(): Promise<void> {
-  if (dbHydrated || !isDatabaseConfigured()) return;
-  dbHydrated = true;
+  if (dbHydrated || !canUseDb()) return;
   try {
     const [latestCfg, recentSent] = await Promise.all([
       getLatestBotConfig(),
@@ -263,19 +297,59 @@ async function hydrateStateFromDbOnce(): Promise<void> {
     for (const id of recentSent) {
       rememberSignalId(id);
     }
+    dbHydrated = true;
   } catch (err) {
-    console.error('Failed to hydrate server state from PostgreSQL:', err);
+    handleDbError('hydrateStateFromDbOnce', err);
+  }
+}
+
+function seedPersistedTradeIds(
+  dbData: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
+): void {
+  for (const bundle of Object.values(dbData)) {
+    if (!bundle) continue;
+    for (const t of bundle.rsi_bb.trades) persistedTradeIds.add(t.id);
+    for (const t of bundle.bj_bot.trades) persistedTradeIds.add(t.id);
+    for (const t of bundle.kea_alpha.trades) persistedTradeIds.add(t.id);
+  }
+}
+
+async function getCachedDbAll30mStats(): Promise<
+  Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
+> {
+  if (
+    cachedDbStats30m &&
+    Date.now() - cachedDbStats30m.updatedAt < DB_STATS_SNAPSHOT_TTL_MS
+  ) {
+    return cachedDbStats30m.data;
+  }
+  if (!canUseDb()) {
+    return cachedDbStats30m?.data || {};
+  }
+  try {
+    const dbData = await getAll30mStatsFromDb();
+    seedPersistedTradeIds(dbData);
+    cachedDbStats30m = { updatedAt: Date.now(), data: dbData };
+    return dbData;
+  } catch (err) {
+    handleDbError('getAll30mStatsFromDb', err);
+    return cachedDbStats30m?.data || {};
   }
 }
 
 /**
- * Собирает завершенные 30-минутные сделки по всем 8 монетам и записывает их в PostgreSQL
- * (вызывается раз в 5 минут для экономии 0.15 CPU / 512 MB RAM на Render).
+ * Собирает завершенные 30-минутные сделки по всем 8 монетам и записывает ТОЛЬКО новые сделки в PostgreSQL
+ * (вызывается раз в 30 минут; если новых сделок нет — базу Neon вообще не будим).
  */
 async function sync30mTradesToPostgres(): Promise<void> {
-  if (isSyncingStats || !isDatabaseConfigured()) return;
+  if (isSyncingStats || !canUseDb()) return;
   isSyncingStats = true;
   try {
+    // На первом прогоне подгружаем уже известные ID сделок из кэша БД, чтобы не слать повторный INSERT впустую
+    if (persistedTradeIds.size === 0 && !cachedDbStats30m) {
+      await getCachedDbAll30mStats();
+    }
+
     const { exchange, strategyConfig, bjConfig, keaConfig } = botState;
     const closedTradesToPersist: CompletedTradeRecord[] = [];
 
@@ -322,8 +396,11 @@ async function sync30mTradesToPostgres(): Promise<void> {
         );
 
         for (const t of [...rsiStats.trades, ...bjStats.trades, ...keaStats.trades]) {
-          // Сохраняем только полностью закрытые сделки (не привязанные к еще открытой последней свече)
-          if (t.exitTimestamp < latestOpenCandleTs || t.exitReason !== 'SIGNAL') {
+          // Сохраняем только полностью закрытые и еще не записанные в БД сделки
+          if (
+            !persistedTradeIds.has(t.id) &&
+            (t.exitTimestamp < latestOpenCandleTs || t.exitReason !== 'SIGNAL')
+          ) {
             closedTradesToPersist.push(t);
           }
         }
@@ -332,13 +409,17 @@ async function sync30mTradesToPostgres(): Promise<void> {
       }
     }
 
-    if (closedTradesToPersist.length > 0) {
+    if (closedTradesToPersist.length > 0 && canUseDb()) {
       await saveCompletedTrades30m(closedTradesToPersist);
-      cachedStats30m = null; // сбрасываем кэш после записи новых сделок
+      for (const t of closedTradesToPersist) {
+        persistedTradeIds.add(t.id);
+      }
+      cachedDbStats30m = null;
+      cachedStats30m = null;
     }
     lastStatsSyncAt = Date.now();
   } catch (err) {
-    console.error('Failed to sync 30m trades to PostgreSQL:', err);
+    handleDbError('sync30mTradesToPostgres', err);
   } finally {
     isSyncingStats = false;
   }
@@ -400,14 +481,7 @@ async function getCachedAll30mStats(): Promise<
     return cachedStats30m.data;
   }
 
-  let dbData: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
-  if (isDatabaseConfigured()) {
-    dbData = await getAll30mStatsFromDb();
-    if (Object.keys(dbData).length === 0) {
-      await sync30mTradesToPostgres();
-      dbData = await getAll30mStatsFromDb();
-    }
-  }
+  const dbData = await getCachedDbAll30mStats();
 
   const reconciledEntries = await Promise.all(
     CRYPTO_ASSETS.map(async (asset) => {
@@ -517,8 +591,10 @@ async function runServerMarketScan(): Promise<void> {
             const res = await sendTelegramAlert(telegramConfig, msg);
             if (!res.ok) {
               forgetSignalId(latestRsiSig.id);
-            } else {
-              await markSignalSentInDb(signalEvent).catch(() => {});
+            } else if (canUseDb()) {
+              await markSignalSentInDb(signalEvent).catch((err) =>
+                handleDbError('markSignalSentInDb', err)
+              );
             }
           }
         }
@@ -562,8 +638,10 @@ async function runServerMarketScan(): Promise<void> {
               const res = await sendTelegramAlert(telegramConfig, msg);
               if (!res.ok) {
                 forgetSignalId(latestBjSig.id);
-              } else {
-                await markSignalSentInDb(signalEvent).catch(() => {});
+              } else if (canUseDb()) {
+                await markSignalSentInDb(signalEvent).catch((err) =>
+                  handleDbError('markSignalSentInDb', err)
+                );
               }
             }
 
@@ -606,8 +684,10 @@ async function runServerMarketScan(): Promise<void> {
                 const res = await sendTelegramAlert(telegramConfig, beMsg);
                 if (!res.ok) {
                   forgetSignalId(beId);
-                } else {
-                  await markSignalSentInDb(beEvent).catch(() => {});
+                } else if (canUseDb()) {
+                  await markSignalSentInDb(beEvent).catch((err) =>
+                    handleDbError('markSignalSentInDb', err)
+                  );
                 }
               }
             }
@@ -651,8 +731,10 @@ async function runServerMarketScan(): Promise<void> {
             const res = await sendTelegramAlert(telegramConfig, msg);
             if (!res.ok) {
               forgetSignalId(latestKeaSig.id);
-            } else {
-              await markSignalSentInDb(signalEvent).catch(() => {});
+            } else if (canUseDb()) {
+              await markSignalSentInDb(signalEvent).catch((err) =>
+                handleDbError('markSignalSentInDb', err)
+              );
             }
           }
         }
@@ -711,29 +793,43 @@ async function startServer() {
     });
   });
 
-  // Получение состояния бота и настроек пользователя из PostgreSQL
+  // Получение состояния бота и настроек пользователя (из кэша памяти, без лишних запросов в Neon при поллинге)
   app.get('/api/bot/state', requireAuth, async (req: AuthRequest, res) => {
     try {
+      await hydrateStateFromDbOnce();
       const uid = req.user?.uid;
-      const [userCfg, dbSentIds] = await Promise.all([
-        uid ? getUserBotConfig(uid) : Promise.resolve(null),
-        getRecentSentSignalIds(300),
-      ]);
 
-      for (const id of dbSentIds) {
-        rememberSignalId(id);
-      }
-
-      if (userCfg) {
-        botState = {
-          ...botState,
-          exchange: 'binance',
-          timeframe: userCfg.timeframe,
-          strategyConfig: { ...botState.strategyConfig, ...userCfg.strategyConfig },
-          bjConfig: { ...botState.bjConfig, ...userCfg.bjConfig },
-          keaConfig: normalizeMigratedKeaConfig(userCfg.keaConfig),
-          telegramConfig: { ...botState.telegramConfig, ...userCfg.telegramConfig },
-        };
+      if (uid && !cachedUserConfigByUid.has(uid) && canUseDb()) {
+        try {
+          const userCfg = await getUserBotConfig(uid);
+          if (userCfg) {
+            const migratedKea = normalizeMigratedKeaConfig(userCfg.keaConfig);
+            botState = {
+              ...botState,
+              exchange: 'binance',
+              timeframe: userCfg.timeframe,
+              strategyConfig: { ...botState.strategyConfig, ...userCfg.strategyConfig },
+              bjConfig: { ...botState.bjConfig, ...userCfg.bjConfig },
+              keaConfig: migratedKea,
+              telegramConfig: { ...botState.telegramConfig, ...userCfg.telegramConfig },
+            };
+            cachedUserConfigByUid.set(
+              uid,
+              JSON.stringify({
+                exchange: 'binance',
+                timeframe: botState.timeframe,
+                strategyConfig: botState.strategyConfig,
+                bjConfig: botState.bjConfig,
+                keaConfig: botState.keaConfig,
+                telegramConfig: botState.telegramConfig,
+              })
+            );
+          } else {
+            cachedUserConfigByUid.set(uid, '');
+          }
+        } catch (err) {
+          handleDbError('getUserBotConfig', err);
+        }
       }
 
       res.json({
@@ -752,7 +848,7 @@ async function startServer() {
     }
   });
 
-  // Сохранение настроек стратегий и Telegram-бота в PostgreSQL
+  // Сохранение настроек стратегий и Telegram-бота (пишем в БД только при реальном изменении)
   app.post('/api/bot/config', requireAuth, async (req: AuthRequest, res) => {
     try {
       const uid = req.user?.uid;
@@ -791,15 +887,23 @@ async function startServer() {
         cachedStats30m = null;
       }
 
-      if (uid) {
-        await upsertUserBotConfig(uid, {
-          exchange: botState.exchange,
-          timeframe: botState.timeframe,
-          strategyConfig: botState.strategyConfig,
-          bjConfig: botState.bjConfig,
-          keaConfig: botState.keaConfig,
-          telegramConfig: botState.telegramConfig,
-        });
+      const payloadToSave = {
+        exchange: botState.exchange,
+        timeframe: botState.timeframe,
+        strategyConfig: botState.strategyConfig,
+        bjConfig: botState.bjConfig,
+        keaConfig: botState.keaConfig,
+        telegramConfig: botState.telegramConfig,
+      };
+      const signature = JSON.stringify(payloadToSave);
+
+      if (uid && cachedUserConfigByUid.get(uid) !== signature) {
+        cachedUserConfigByUid.set(uid, signature);
+        if (canUseDb()) {
+          await upsertUserBotConfig(uid, payloadToSave).catch((err) =>
+            handleDbError('upsertUserBotConfig', err)
+          );
+        }
       }
 
       res.json({ ok: true, lastScanAt: botState.lastScanAt });
@@ -809,26 +913,28 @@ async function startServer() {
     }
   });
 
-  // Отметка сигнала как отправленного в PostgreSQL (без дубликатов)
+  // Отметка сигнала как отправленного (без дубликатов, с graceful fallback при недоступности БД)
   app.post('/api/bot/mark-sent', requireAuth, async (req: AuthRequest, res) => {
     try {
       const { signalId, symbol, strategyName, signalType, price, candleTimestamp } =
         req.body || {};
       if (typeof signalId === 'string' && signalId.length > 0) {
         rememberSignalId(signalId);
-        await markSignalSentInDb({
-          id: signalId,
-          symbol: (symbol || 'BTCUSDT') as CryptoSymbol,
-          strategyName:
-            strategyName === 'Bj Bot'
-              ? 'Bj Bot'
-              : strategyName === 'KEA-30m'
-              ? 'KEA-30m'
-              : 'RSI+BB',
-          type: signalType || 'OVERSOLD_BUY',
-          price: Number(price) || 0,
-          candleTimestamp: Number(candleTimestamp) || Date.now(),
-        });
+        if (canUseDb()) {
+          await markSignalSentInDb({
+            id: signalId,
+            symbol: (symbol || 'BTCUSDT') as CryptoSymbol,
+            strategyName:
+              strategyName === 'Bj Bot'
+                ? 'Bj Bot'
+                : strategyName === 'KEA-30m'
+                ? 'KEA-30m'
+                : 'RSI+BB',
+            type: signalType || 'OVERSOLD_BUY',
+            price: Number(price) || 0,
+            candleTimestamp: Number(candleTimestamp) || Date.now(),
+          }).catch((err) => handleDbError('markSignalSentInDb', err));
+        }
       }
       res.json({ ok: true });
     } catch (error: any) {
@@ -837,7 +943,7 @@ async function startServer() {
     }
   });
 
-  // Накопленная статистика успешности сделок за 30 мин из PostgreSQL
+  // Накопленная статистика успешности сделок за 30 мин (из кэша БД в памяти + свежие 220 свечей Binance)
   app.get('/api/stats/30m', requireAuth, async (_req: AuthRequest, res) => {
     try {
       const stats = await getCachedAll30mStats();
@@ -903,19 +1009,8 @@ async function startServer() {
             botState.bjConfig,
             {
               getPairStats30m: async (sym) => {
-                if (isDatabaseConfigured()) {
-                  let dbPair = await getPairStats30mFromDb(sym);
-                  if (
-                    dbPair.rsi_bb.totalTrades === 0 &&
-                    dbPair.bj_bot.totalTrades === 0 &&
-                    dbPair.kea_alpha.totalTrades === 0
-                  ) {
-                    await sync30mTradesToPostgres();
-                    dbPair = await getPairStats30mFromDb(sym);
-                  }
-                  return computeReconciledPairStats30m(sym, dbPair);
-                }
-                return computeReconciledPairStats30m(sym);
+                const dbAll = await getCachedDbAll30mStats();
+                return computeReconciledPairStats30m(sym, dbAll[sym]);
               },
               getAllSummary30m: async () => {
                 const all = await getCachedAll30mStats();
@@ -995,7 +1090,11 @@ async function startServer() {
                   ...botState.telegramConfig,
                   ...patch,
                 };
-                await updateLatestTelegramConfigInDb(botState.telegramConfig).catch(() => {});
+                if (canUseDb()) {
+                  await updateLatestTelegramConfigInDb(botState.telegramConfig).catch(
+                    (err) => handleDbError('updateLatestTelegramConfigInDb', err)
+                  );
+                }
                 return botState.telegramConfig;
               },
             },

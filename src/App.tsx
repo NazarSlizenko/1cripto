@@ -370,28 +370,32 @@ export default function App() {
     return () => clearInterval(timer);
   }, [hasServerBackend, telegramConfig.botToken, exchange, strategyConfig, bjConfig, keaConfig]);
 
-  // Автоматическая синхронизация всех настроек с сервером (только для авторизованного пользователя)
+  // Автоматическая синхронизация всех настроек с сервером с дебаунсом 800мс (только для авторизованного пользователя)
   useEffect(() => {
     const token = idTokenRef.current;
     if (!authUser || !token) return;
 
-    fetch('/api/bot/config', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({
-        exchange,
-        timeframe,
-        strategyConfig,
-        bjConfig,
-        keaConfig,
-        telegramConfig,
-      }),
-    }).catch(() => {
-      // ignore network error
-    });
+    const timer = setTimeout(() => {
+      fetch('/api/bot/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          exchange,
+          timeframe,
+          strategyConfig,
+          bjConfig,
+          keaConfig,
+          telegramConfig,
+        }),
+      }).catch(() => {
+        // ignore network error
+      });
+    }, 800);
+
+    return () => clearTimeout(timer);
   }, [authUser, exchange, timeframe, strategyConfig, bjConfig, keaConfig, telegramConfig]);
 
   const handleUpdateStrategy = (cfg: RsiBbStrategyConfig) => {
