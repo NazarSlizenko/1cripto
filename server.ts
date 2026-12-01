@@ -13,16 +13,31 @@ import {
   CompletedTradeRecord,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  DEFAULT_DZENGI_TRADE_CONFIG,
+  DzengiAutoTradeConfig,
+  DzengiTradeExecutionLog,
   ExchangeId,
   KeaConfig,
+  resolveDzengiOrderSymbol,
   RsiBbStrategyConfig,
+  StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
   TelegramConfig,
   TimeframeId,
   Trend4hInfo,
 } from './src/types/crypto.ts';
-import { fetchHistoricalCandles } from './src/services/exchangeService.ts';
+import { fetchHistoricalCandles, fetchLatestSpotPrice } from './src/services/exchangeService.ts';
+import {
+  closeDzengiPositionById,
+  closeMatchingDzengiPositions,
+  executeDzengiTradeOrder,
+  fetchDzengiAccountSummary,
+  fetchDzengiLeverageSettings,
+  fetchDzengiOpenPositions,
+  isDzengiTradingConfigured,
+  sanitizeDzengiTradeConfig,
+} from './src/services/dzengiTradeService.ts';
 import { computeIndicators } from './src/math/indicators.ts';
 import { computeBjBotSeries } from './src/math/bjBot.ts';
 import { computeKeaAlphaSeries, DEFAULT_KEA_CONFIG } from './src/math/keaAlpha.ts';
@@ -77,6 +92,7 @@ interface ServerBotState {
   strategyConfig: RsiBbStrategyConfig;
   bjConfig: BjBotConfig;
   keaConfig: KeaConfig;
+  dzengiTradeConfig: DzengiAutoTradeConfig;
   telegramConfig: TelegramConfig;
   sentSignalIds: string[];
   lastScanAt: number | null;
@@ -122,6 +138,10 @@ const defaultState: ServerBotState = {
     minBbWidth: 1.5,
   },
   keaConfig: { ...DEFAULT_KEA_CONFIG },
+  dzengiTradeConfig: {
+    ...DEFAULT_DZENGI_TRADE_CONFIG,
+    rules: DEFAULT_DZENGI_TRADE_CONFIG.rules.map((r) => ({ ...r })),
+  },
   telegramConfig: {
     botToken: process.env.TELEGRAM_BOT_TOKEN || '',
     chatId: process.env.TELEGRAM_CHAT_ID || '',
@@ -135,8 +155,11 @@ const defaultState: ServerBotState = {
 
 let botState: ServerBotState = { ...defaultState };
 const sentSet = new Set<string>();
+const executedTradeSignalIds = new Set<string>();
+const dzengiExecutionLogs: DzengiTradeExecutionLog[] = [];
 const persistedTradeIds = new Set<string>();
 const cachedUserConfigByUid = new Map<string, string>();
+let ownerUidLock: string | null = null;
 let dbHydrated = false;
 let dbBackoffUntil = 0;
 let isScanning = false;
@@ -287,6 +310,10 @@ async function hydrateStateFromDbOnce(): Promise<void> {
         strategyConfig: { ...botState.strategyConfig, ...latestCfg.strategyConfig },
         bjConfig: { ...botState.bjConfig, ...latestCfg.bjConfig },
         keaConfig: normalizeMigratedKeaConfig(latestCfg.keaConfig),
+        dzengiTradeConfig: sanitizeDzengiTradeConfig(
+          latestCfg.dzengiTradeConfig,
+          botState.dzengiTradeConfig
+        ),
         telegramConfig: {
           ...botState.telegramConfig,
           ...latestCfg.telegramConfig,
@@ -507,9 +534,107 @@ async function getCachedAll30mStats(): Promise<
   return data;
 }
 
+function appendDzengiLog(log: DzengiTradeExecutionLog): void {
+  dzengiExecutionLogs.unshift(log);
+  if (dzengiExecutionLogs.length > 50) {
+    dzengiExecutionLogs.length = 50;
+  }
+}
+
+function getEntrySideFromSignal(signalType: string): 'BUY' | 'SELL' | null {
+  if (
+    signalType === 'OVERSOLD_BUY' ||
+    signalType === 'LONG' ||
+    signalType === 'KEA LONG'
+  ) {
+    return 'BUY';
+  }
+  if (
+    signalType === 'OVERBOUGHT_SELL' ||
+    signalType === 'SHORT' ||
+    signalType === 'KEA SHORT'
+  ) {
+    return 'SELL';
+  }
+  return null;
+}
+
+async function handleAutoTradeForClosedSignal(
+  signalEvent: StrategySignalEvent,
+  strategyId: StrategyId,
+  livePrice: number
+): Promise<void> {
+  const cfg = botState.dzengiTradeConfig;
+  if (!cfg.enabled) return;
+
+  const matchingRules = cfg.rules.filter(
+    (r) => r.enabled && r.symbol === signalEvent.symbol && r.strategyId === strategyId
+  );
+  if (matchingRules.length === 0) return;
+
+  const entrySide = getEntrySideFromSignal(signalEvent.type);
+  const isExitSignal =
+    signalEvent.type === 'L EXIT' ||
+    signalEvent.type === 'S EXIT' ||
+    signalEvent.type === 'KEA EXIT';
+
+  for (const rule of matchingRules) {
+    if (entrySide) {
+      if ((signalEvent.confluenceScore ?? 1) < cfg.minConfluenceScore) continue;
+      const tradeKey = `open:${rule.id}:${signalEvent.id}`;
+      if (executedTradeSignalIds.has(tradeKey)) continue;
+      executedTradeSignalIds.add(tradeKey);
+
+      const log = await executeDzengiTradeOrder({
+        symbol: rule.symbol,
+        strategyId,
+        signalType: signalEvent.type,
+        side: entrySide,
+        marketMode: rule.marketMode,
+        leverage: rule.leverage,
+        maxUsdPercent: rule.maxUsdPercent,
+        currentPrice: livePrice || signalEvent.price,
+        attachSlTp: rule.attachSlTp,
+        stopLoss: signalEvent.stopPrice,
+        targetPrice: signalEvent.targetPrice,
+        dryRun: cfg.dryRun,
+        maxConcurrentExposurePercent: cfg.maxConcurrentExposurePercent,
+      });
+      appendDzengiLog(log);
+
+      if (
+        (log.status === 'EXECUTED' || log.status === 'ERROR') &&
+        botState.telegramConfig.botToken.trim() &&
+        botState.telegramConfig.chatId.trim()
+      ) {
+        const icon = log.status === 'EXECUTED' ? '⚡' : '⚠️';
+        await sendTelegramAlert(
+          botState.telegramConfig,
+          `${icon} <b>Dzengi Авто-торговля (${signalEvent.strategyName})</b>\n${log.message}`
+        ).catch(() => {});
+      }
+    } else if (isExitSignal && rule.closeOnExitSignal) {
+      const closeKey = `close:${rule.id}:${signalEvent.id}`;
+      if (executedTradeSignalIds.has(closeKey)) continue;
+      executedTradeSignalIds.add(closeKey);
+
+      const closeLogs = await closeMatchingDzengiPositions({
+        symbol: rule.symbol,
+        strategyId,
+        signalType: signalEvent.type,
+        dryRun: cfg.dryRun,
+        marketMode: rule.marketMode,
+      });
+      for (const cl of closeLogs) {
+        appendDzengiLog(cl);
+      }
+    }
+  }
+}
+
 /**
  * Фоновый серверный сканер 24/7:
- * Опрашивает криптовалюты на сервере, шлет Telegram-алерты и периодически сохраняет 30m сделки в PostgreSQL.
+ * Опрашивает активы на сервере, шлет Telegram-алерты, исполняет авто-сделки на Dzengi и периодически сохраняет 30m сделки в PostgreSQL.
  */
 async function runServerMarketScan(): Promise<void> {
   if (isScanning) return;
@@ -523,15 +648,18 @@ async function runServerMarketScan(): Promise<void> {
       await sync30mTradesToPostgres();
     }
 
-    const { exchange, timeframe, strategyConfig, bjConfig, keaConfig, telegramConfig } = botState;
+    const { exchange, timeframe, strategyConfig, bjConfig, keaConfig, telegramConfig, dzengiTradeConfig } =
+      botState;
     botState.lastScanAt = Date.now();
 
     const canSendTg =
       telegramConfig.autoNotify &&
       telegramConfig.botToken.trim().length > 0 &&
       telegramConfig.chatId.trim().length > 0;
+    const canAutoTrade =
+      dzengiTradeConfig.enabled && dzengiTradeConfig.rules.some((r) => r.enabled);
 
-    if (!canSendTg) {
+    if (!canSendTg && !canAutoTrade) {
       return;
     }
 
@@ -576,30 +704,35 @@ async function runServerMarketScan(): Promise<void> {
           const latestRsiSig = rsiSignals.find(
             (s) => s.candleTimestamp === lastClosedC.timestamp
           );
-          if (
-            latestRsiSig &&
-            (latestRsiSig.confluenceScore ?? 1) >= minScore &&
-            !sentSet.has(latestRsiSig.id)
-          ) {
-            rememberSignalId(latestRsiSig.id);
-            const signalEvent: StrategySignalEvent = {
-              ...latestRsiSig,
-              telegramSent: true,
-            };
+          if (latestRsiSig) {
+            if (canAutoTrade) {
+              await handleAutoTradeForClosedSignal(latestRsiSig, 'rsi_bb', lastC.close);
+            }
+            if (
+              canSendTg &&
+              (latestRsiSig.confluenceScore ?? 1) >= minScore &&
+              !sentSet.has(latestRsiSig.id)
+            ) {
+              rememberSignalId(latestRsiSig.id);
+              const signalEvent: StrategySignalEvent = {
+                ...latestRsiSig,
+                telegramSent: true,
+              };
 
-            const msg = formatSignalTelegramMessage(
-              signalEvent,
-              exchange,
-              strategyConfig,
-              bjConfig
-            );
-            const res = await sendTelegramAlert(telegramConfig, msg);
-            if (!res.ok) {
-              forgetSignalId(latestRsiSig.id);
-            } else if (canUseDb()) {
-              await markSignalSentInDb(signalEvent).catch((err) =>
-                handleDbError('markSignalSentInDb', err)
+              const msg = formatSignalTelegramMessage(
+                signalEvent,
+                exchange,
+                strategyConfig,
+                bjConfig
               );
+              const res = await sendTelegramAlert(telegramConfig, msg);
+              if (!res.ok) {
+                forgetSignalId(latestRsiSig.id);
+              } else if (canUseDb()) {
+                await markSignalSentInDb(signalEvent).catch((err) =>
+                  handleDbError('markSignalSentInDb', err)
+                );
+              }
             }
           }
         }
@@ -623,35 +756,41 @@ async function runServerMarketScan(): Promise<void> {
               (s) => s.candleTimestamp === lastClosedC.timestamp
             );
 
-            if (
-              latestBjSig &&
-              (latestBjSig.confluenceScore ?? 1) >= minScore &&
-              !sentSet.has(latestBjSig.id)
-            ) {
-              rememberSignalId(latestBjSig.id);
-              const signalEvent: StrategySignalEvent = {
-                ...latestBjSig,
-                telegramSent: true,
-              };
+            if (latestBjSig) {
+              if (canAutoTrade) {
+                await handleAutoTradeForClosedSignal(latestBjSig, 'bj_bot', lastC.close);
+              }
+              if (
+                canSendTg &&
+                (latestBjSig.confluenceScore ?? 1) >= minScore &&
+                !sentSet.has(latestBjSig.id)
+              ) {
+                rememberSignalId(latestBjSig.id);
+                const signalEvent: StrategySignalEvent = {
+                  ...latestBjSig,
+                  telegramSent: true,
+                };
 
-              const msg = formatSignalTelegramMessage(
-                signalEvent,
-                exchange,
-                strategyConfig,
-                bjConfig
-              );
-              const res = await sendTelegramAlert(telegramConfig, msg);
-              if (!res.ok) {
-                forgetSignalId(latestBjSig.id);
-              } else if (canUseDb()) {
-                await markSignalSentInDb(signalEvent).catch((err) =>
-                  handleDbError('markSignalSentInDb', err)
+                const msg = formatSignalTelegramMessage(
+                  signalEvent,
+                  exchange,
+                  strategyConfig,
+                  bjConfig
                 );
+                const res = await sendTelegramAlert(telegramConfig, msg);
+                if (!res.ok) {
+                  forgetSignalId(latestBjSig.id);
+                } else if (canUseDb()) {
+                  await markSignalSentInDb(signalEvent).catch((err) =>
+                    handleDbError('markSignalSentInDb', err)
+                  );
+                }
               }
             }
 
             // Проверка перевода SL в безубыток (+50% пути к TP)
             if (
+              canSendTg &&
               notifyBe &&
               lastBjBar.breakevenTriggered &&
               lastBjBar.activeEntryTimestamp &&
@@ -716,30 +855,35 @@ async function runServerMarketScan(): Promise<void> {
           const latestKeaSig = keaData.signals.find(
             (s) => s.candleTimestamp === lastClosedC.timestamp
           );
-          if (
-            latestKeaSig &&
-            (latestKeaSig.confluenceScore ?? 1) >= minScore &&
-            !sentSet.has(latestKeaSig.id)
-          ) {
-            rememberSignalId(latestKeaSig.id);
-            const signalEvent: StrategySignalEvent = {
-              ...latestKeaSig,
-              telegramSent: true,
-            };
+          if (latestKeaSig) {
+            if (canAutoTrade) {
+              await handleAutoTradeForClosedSignal(latestKeaSig, 'kea_alpha', lastC.close);
+            }
+            if (
+              canSendTg &&
+              (latestKeaSig.confluenceScore ?? 1) >= minScore &&
+              !sentSet.has(latestKeaSig.id)
+            ) {
+              rememberSignalId(latestKeaSig.id);
+              const signalEvent: StrategySignalEvent = {
+                ...latestKeaSig,
+                telegramSent: true,
+              };
 
-            const msg = formatSignalTelegramMessage(
-              signalEvent,
-              exchange,
-              strategyConfig,
-              bjConfig
-            );
-            const res = await sendTelegramAlert(telegramConfig, msg);
-            if (!res.ok) {
-              forgetSignalId(latestKeaSig.id);
-            } else if (canUseDb()) {
-              await markSignalSentInDb(signalEvent).catch((err) =>
-                handleDbError('markSignalSentInDb', err)
+              const msg = formatSignalTelegramMessage(
+                signalEvent,
+                exchange,
+                strategyConfig,
+                bjConfig
               );
+              const res = await sendTelegramAlert(telegramConfig, msg);
+              if (!res.ok) {
+                forgetSignalId(latestKeaSig.id);
+              } else if (canUseDb()) {
+                await markSignalSentInDb(signalEvent).catch((err) =>
+                  handleDbError('markSignalSentInDb', err)
+                );
+              }
             }
           }
         }
@@ -816,6 +960,9 @@ async function startServer() {
               strategyConfig: { ...botState.strategyConfig, ...userCfg.strategyConfig },
               bjConfig: { ...botState.bjConfig, ...userCfg.bjConfig },
               keaConfig: migratedKea,
+              dzengiTradeConfig: userCfg.dzengiTradeConfig
+                ? sanitizeDzengiTradeConfig(userCfg.dzengiTradeConfig, botState.dzengiTradeConfig)
+                : botState.dzengiTradeConfig,
               telegramConfig: { ...botState.telegramConfig, ...userCfg.telegramConfig },
             };
             cachedUserConfigByUid.set(
@@ -826,6 +973,7 @@ async function startServer() {
                 strategyConfig: botState.strategyConfig,
                 bjConfig: botState.bjConfig,
                 keaConfig: botState.keaConfig,
+                dzengiTradeConfig: botState.dzengiTradeConfig,
                 telegramConfig: botState.telegramConfig,
               })
             );
@@ -888,6 +1036,12 @@ async function startServer() {
           ...body.telegramConfig,
         };
       }
+      if (body.dzengiTradeConfig) {
+        botState.dzengiTradeConfig = sanitizeDzengiTradeConfig(
+          body.dzengiTradeConfig,
+          botState.dzengiTradeConfig
+        );
+      }
       if (statsConfigChanged) {
         cachedStats30m = null;
       }
@@ -898,6 +1052,7 @@ async function startServer() {
         strategyConfig: botState.strategyConfig,
         bjConfig: botState.bjConfig,
         keaConfig: botState.keaConfig,
+        dzengiTradeConfig: botState.dzengiTradeConfig,
         telegramConfig: botState.telegramConfig,
       };
       const signature = JSON.stringify(payloadToSave);
@@ -915,6 +1070,216 @@ async function startServer() {
     } catch (error: any) {
       console.error('Failed to save bot config:', error);
       res.status(500).json({ error: error.message || 'Failed to save bot config' });
+    }
+  });
+
+  function isDzengiOwnerAllowed(req: AuthRequest): boolean {
+    const email = (req.user?.email || '').toLowerCase();
+    const uid = req.user?.uid || '';
+    const allowEnv = (process.env.DZENGI_ALLOWED_EMAIL || '').trim();
+    if (allowEnv.length > 0) {
+      const allowed = allowEnv
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      return Boolean(email && allowed.includes(email));
+    }
+    if (!ownerUidLock && uid) {
+      ownerUidLock = uid;
+    }
+    return Boolean(uid && ownerUidLock === uid);
+  }
+
+  // Безопасный прокси-статус аккаунта Dzengi и правил авто-торговли (ключи только в process.env)
+  app.get('/api/dzengi/status', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ к торговому API Dzengi ограничен владельцем' });
+      }
+      await hydrateStateFromDbOnce();
+      const { configured, demo } = isDzengiTradingConfigured();
+      let account = null;
+      let positions: any[] = [];
+      let accountError: string | null = null;
+
+      if (configured) {
+        try {
+          const [acc, pos] = await Promise.all([
+            fetchDzengiAccountSummary(),
+            fetchDzengiOpenPositions().catch(() => []),
+          ]);
+          account = acc;
+          positions = pos;
+        } catch (err: any) {
+          accountError = err?.message || 'Не удалось получить баланс аккаунта Dzengi';
+        }
+      }
+
+      res.json({
+        configured,
+        demo,
+        config: botState.dzengiTradeConfig,
+        logs: dzengiExecutionLogs.slice(0, 30),
+        account,
+        positions,
+        accountError,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to load Dzengi status' });
+    }
+  });
+
+  app.get('/api/dzengi/leverage-settings', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Forbidden' });
+      }
+      const sym = String(req.query.symbol || 'BTCUSDT') as CryptoSymbol;
+      if (!CRYPTO_ASSETS.some((a) => a.symbol === sym)) {
+        return res.status(400).json({ error: 'Неподдерживаемый инструмент' });
+      }
+      const mode = req.query.marketMode === 'SPOT' ? 'SPOT' : 'LEVERAGE';
+      const resolved = resolveDzengiOrderSymbol(sym, mode);
+      if (!resolved) {
+        return res.json({ tradable: false, values: [] });
+      }
+      const { configured } = isDzengiTradingConfigured();
+      const settings =
+        configured && resolved.effectiveMode === 'LEVERAGE'
+          ? await fetchDzengiLeverageSettings(resolved.dzengiSymbol)
+          : { values: resolved.effectiveMode === 'LEVERAGE' ? [2, 5, 10, 20] : [1] };
+
+      res.json({
+        tradable: true,
+        dzengiSymbol: resolved.dzengiSymbol,
+        marketMode: resolved.effectiveMode,
+        values:
+          settings.values.length > 0
+            ? settings.values
+            : resolved.effectiveMode === 'LEVERAGE'
+            ? [2, 5, 10, 20]
+            : [1],
+        currentValue: settings.currentValue,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to load leverage settings' });
+    }
+  });
+
+  app.post('/api/dzengi/config', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
+      }
+      const uid = req.user?.uid;
+      botState.dzengiTradeConfig = sanitizeDzengiTradeConfig(
+        req.body,
+        botState.dzengiTradeConfig
+      );
+
+      const payloadToSave = {
+        exchange: botState.exchange,
+        timeframe: botState.timeframe,
+        strategyConfig: botState.strategyConfig,
+        bjConfig: botState.bjConfig,
+        keaConfig: botState.keaConfig,
+        dzengiTradeConfig: botState.dzengiTradeConfig,
+        telegramConfig: botState.telegramConfig,
+      };
+      const signature = JSON.stringify(payloadToSave);
+      if (uid && cachedUserConfigByUid.get(uid) !== signature) {
+        cachedUserConfigByUid.set(uid, signature);
+        if (canUseDb()) {
+          await upsertUserBotConfig(uid, payloadToSave).catch((err) =>
+            handleDbError('upsertUserBotConfig', err)
+          );
+        }
+      }
+      res.json({ ok: true, config: botState.dzengiTradeConfig });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to save Dzengi config' });
+    }
+  });
+
+  app.post('/api/dzengi/order', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
+      }
+      const body = req.body || {};
+      const symbol = String(body.symbol || '') as CryptoSymbol;
+      if (!CRYPTO_ASSETS.some((a) => a.symbol === symbol)) {
+        return res.status(400).json({ error: 'Некорректный тикер инструмента' });
+      }
+      const side = body.side === 'SELL' ? 'SELL' : body.side === 'BUY' ? 'BUY' : null;
+      if (!side) {
+        return res.status(400).json({ error: 'Направление сделки должно быть BUY или SELL' });
+      }
+      const marketMode = body.marketMode === 'SPOT' ? 'SPOT' : 'LEVERAGE';
+      const strategyId: StrategyId =
+        body.strategyId === 'rsi_bb' || body.strategyId === 'bj_bot' || body.strategyId === 'kea_alpha'
+          ? body.strategyId
+          : 'bj_bot';
+      const leverage = Math.max(1, Math.min(50, Math.round(Number(body.leverage) || 10)));
+      const maxUsdPercent = Math.max(1, Math.min(100, Number(body.maxUsdPercent) || 10));
+      const attachSlTp = body.attachSlTp !== false;
+      const dryRun = body.dryRun !== false;
+
+      let price = Number(body.price) || 0;
+      if (price <= 0) {
+        const spot = await fetchLatestSpotPrice(symbol);
+        price = spot || 0;
+      }
+      if (price <= 0) {
+        return res.status(400).json({ error: 'Не удалось получить текущую рыночную цену' });
+      }
+
+      const stopLoss =
+        typeof body.stopLoss === 'number' && body.stopLoss > 0 ? body.stopLoss : undefined;
+      const targetPrice =
+        typeof body.targetPrice === 'number' && body.targetPrice > 0
+          ? body.targetPrice
+          : undefined;
+
+      const log = await executeDzengiTradeOrder({
+        symbol,
+        strategyId,
+        signalType: 'MANUAL',
+        side,
+        marketMode,
+        leverage,
+        maxUsdPercent,
+        currentPrice: price,
+        attachSlTp,
+        stopLoss,
+        targetPrice,
+        dryRun,
+        maxConcurrentExposurePercent:
+          botState.dzengiTradeConfig.maxConcurrentExposurePercent || 100,
+      });
+      appendDzengiLog(log);
+      res.json({ ok: log.status === 'EXECUTED' || log.status === 'SIMULATED', log });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Ошибка выполнения ордера Dzengi' });
+    }
+  });
+
+  app.post('/api/dzengi/close-position', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
+      }
+      const positionId = String(req.body?.positionId || '').trim();
+      if (!positionId || positionId.length > 80) {
+        return res.status(400).json({ error: 'Некорректный positionId' });
+      }
+      const closed = await closeDzengiPositionById(positionId);
+      if (!closed.ok) {
+        return res.status(400).json({ ok: false, error: closed.error });
+      }
+      res.json({ ok: true, result: closed.result });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Ошибка закрытия позиции Dzengi' });
     }
   });
 

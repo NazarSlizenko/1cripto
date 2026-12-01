@@ -11,6 +11,8 @@ import {
   CompletedTradeRecord,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  DEFAULT_DZENGI_TRADE_CONFIG,
+  DzengiAutoTradeConfig,
   ExchangeId,
   KeaConfig,
   RsiBbStrategyConfig,
@@ -28,6 +30,7 @@ export interface PersistedBotConfigPayload {
   strategyConfig: RsiBbStrategyConfig;
   bjConfig: BjBotConfig;
   keaConfig?: KeaConfig;
+  dzengiTradeConfig?: DzengiAutoTradeConfig;
   telegramConfig: TelegramConfig;
 }
 
@@ -103,14 +106,20 @@ function summarizeTradeRows(
 }
 
 function extractPersistedConfigs(row: typeof botConfigs.$inferSelect): PersistedBotConfigPayload {
-  const rawStrategy = (row.strategyConfig || {}) as RsiBbStrategyConfig & { __keaConfig?: KeaConfig };
-  const { __keaConfig, ...cleanStrategy } = rawStrategy;
+  const rawStrategy = (row.strategyConfig || {}) as RsiBbStrategyConfig & {
+    __keaConfig?: KeaConfig;
+    __dzengiTradeConfig?: DzengiAutoTradeConfig;
+  };
+  const { __keaConfig, __dzengiTradeConfig, ...cleanStrategy } = rawStrategy;
   return {
     exchange: row.exchange as ExchangeId,
     timeframe: row.timeframe as TimeframeId,
     strategyConfig: cleanStrategy,
     bjConfig: row.bjConfig,
     keaConfig: __keaConfig ? { ...DEFAULT_KEA_CONFIG, ...__keaConfig } : DEFAULT_KEA_CONFIG,
+    dzengiTradeConfig: __dzengiTradeConfig
+      ? { ...DEFAULT_DZENGI_TRADE_CONFIG, ...__dzengiTradeConfig }
+      : DEFAULT_DZENGI_TRADE_CONFIG,
     telegramConfig: row.telegramConfig,
   };
 }
@@ -164,6 +173,7 @@ export async function upsertUserBotConfig(
     const packedStrategyConfig = {
       ...payload.strategyConfig,
       ...(payload.keaConfig ? { __keaConfig: payload.keaConfig } : {}),
+      ...(payload.dzengiTradeConfig ? { __dzengiTradeConfig: payload.dzengiTradeConfig } : {}),
     } as RsiBbStrategyConfig;
 
     await db

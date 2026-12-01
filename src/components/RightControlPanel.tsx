@@ -9,18 +9,25 @@ import {
   Candle,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  DzengiAccountSummary,
+  DzengiAutoTradeConfig,
+  DzengiMarketMode,
+  DzengiOpenPosition,
+  DzengiTradeExecutionLog,
   formatCryptoPrice,
   getAssetExchangeName,
   getAssetPairLabel,
   Indicators,
   KeaConfig,
   RsiBbStrategyConfig,
+  StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
   TelegramConfig,
   TimeframeId,
   Trend4hInfo,
 } from '../types/crypto';
+import { DzengiTradePanel } from './DzengiTradePanel';
 import {
   Send,
   Bell,
@@ -32,6 +39,7 @@ import {
   Check,
   Info,
   TrendingUp,
+  Zap,
 } from 'lucide-react';
 
 interface RightControlPanelProps {
@@ -71,6 +79,34 @@ interface RightControlPanelProps {
   >;
   trend4hBySymbol?: Partial<Record<CryptoSymbol, Trend4hInfo>>;
   timeframe: TimeframeId;
+  isAuthenticated: boolean;
+  dzengiConfigured: boolean;
+  dzengiDemo: boolean;
+  dzengiLoading: boolean;
+  dzengiSaving: boolean;
+  dzengiAccount: DzengiAccountSummary | null;
+  dzengiPositions: DzengiOpenPosition[];
+  dzengiLogs: DzengiTradeExecutionLog[];
+  dzengiAccountError: string | null;
+  dzengiFeedback: { type: 'success' | 'error'; message: string } | null;
+  dzengiConfig: DzengiAutoTradeConfig;
+  onUpdateDzengiConfig: (cfg: DzengiAutoTradeConfig) => Promise<void>;
+  onRefreshDzengiStatus: () => Promise<void>;
+  onFetchDzengiLeverage: (
+    sym: CryptoSymbol,
+    mode: DzengiMarketMode
+  ) => Promise<{ values: number[]; dzengiSymbol?: string; marketMode?: DzengiMarketMode }>;
+  onManualDzengiOrder: (payload: {
+    symbol: CryptoSymbol;
+    strategyId: StrategyId;
+    side: 'BUY' | 'SELL';
+    marketMode: DzengiMarketMode;
+    leverage: number;
+    maxUsdPercent: number;
+    attachSlTp: boolean;
+    dryRun: boolean;
+  }) => Promise<void>;
+  onCloseDzengiPosition: (positionId: string) => Promise<void>;
 }
 
 interface ToggleSwitchProps {
@@ -138,9 +174,25 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   stats30mBySymbol,
   trend4hBySymbol,
   timeframe,
+  isAuthenticated,
+  dzengiConfigured,
+  dzengiDemo,
+  dzengiLoading,
+  dzengiSaving,
+  dzengiAccount,
+  dzengiPositions,
+  dzengiLogs,
+  dzengiAccountError,
+  dzengiFeedback,
+  dzengiConfig,
+  onUpdateDzengiConfig,
+  onRefreshDzengiStatus,
+  onFetchDzengiLeverage,
+  onManualDzengiOrder,
+  onCloseDzengiPosition,
 }) => {
   const [activeTab, setActiveTab] = useState<
-    'strategy' | 'stats30m' | 'telegram' | 'signals'
+    'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals'
   >('strategy');
   const [showTgHelp, setShowTgHelp] = useState(false);
   const [isCoinDropdownOpen, setIsCoinDropdownOpen] = useState(false);
@@ -399,11 +451,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
       {/* ПАНЕЛЬ 2: Стратегии, Статистика 30м, Telegram-Бот и Сигналы */}
       <div className="bg-[#11151D] text-slate-100 rounded-xl p-4 sm:p-5 border border-white/[0.08] flex flex-col">
         {/* Сегментированная навигация панели */}
-        <div className="grid grid-cols-2 xl:grid-cols-4 gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg mb-4">
+        <div className="flex flex-wrap gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg mb-4">
           <button
             type="button"
             onClick={() => setActiveTab('strategy')}
-            className={`py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`flex-1 min-w-[96px] py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'strategy'
                 ? 'bg-[#222936] text-white font-semibold'
                 : 'text-slate-400 hover:text-slate-200'
@@ -415,8 +467,21 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
 
           <button
             type="button"
+            onClick={() => setActiveTab('trading')}
+            className={`flex-1 min-w-[96px] py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
+              activeTab === 'trading'
+                ? 'bg-[#222936] text-emerald-300 font-semibold'
+                : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Zap className="w-3.5 h-3.5 shrink-0" />
+            <span>Торговля</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('stats30m')}
-            className={`py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`flex-1 min-w-[96px] py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'stats30m'
                 ? 'bg-[#222936] text-white font-semibold'
                 : 'text-slate-400 hover:text-slate-200'
@@ -429,7 +494,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('telegram')}
-            className={`py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`flex-1 min-w-[105px] py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'telegram'
                 ? 'bg-[#222936] text-white font-semibold'
                 : 'text-slate-400 hover:text-slate-200'
@@ -442,7 +507,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
           <button
             type="button"
             onClick={() => setActiveTab('signals')}
-            className={`py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+            className={`flex-1 min-w-[105px] py-2 px-2 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap cursor-pointer ${
               activeTab === 'signals'
                 ? 'bg-[#222936] text-white font-semibold'
                 : 'text-slate-400 hover:text-slate-200'
@@ -452,6 +517,30 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
             <span>Сигналы ({latest50Signals.length})</span>
           </button>
         </div>
+
+        {/* ВКЛАДКА 2: Торговля Dzengi */}
+        {activeTab === 'trading' && (
+          <DzengiTradePanel
+            isAuthenticated={isAuthenticated}
+            configured={dzengiConfigured}
+            demo={dzengiDemo}
+            loading={dzengiLoading}
+            saving={dzengiSaving}
+            account={dzengiAccount}
+            positions={dzengiPositions}
+            logs={dzengiLogs}
+            accountError={dzengiAccountError}
+            tradeFeedback={dzengiFeedback}
+            config={dzengiConfig}
+            currentSymbol={symbol}
+            currentSpotPrice={spotPrice || latestCandle?.close || 0}
+            onUpdateConfig={onUpdateDzengiConfig}
+            onRefreshStatus={onRefreshDzengiStatus}
+            onFetchLeverageSettings={onFetchDzengiLeverage}
+            onManualOrder={onManualDzengiOrder}
+            onClosePosition={onCloseDzengiPosition}
+          />
+        )}
 
         {/* ВКЛАДКА 1: Стратегии */}
         {activeTab === 'strategy' && (

@@ -1,0 +1,750 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import crypto from 'crypto';
+import {
+  CRYPTO_ASSETS,
+  CryptoSymbol,
+  DEFAULT_DZENGI_TRADE_CONFIG,
+  DzengiAccountSummary,
+  DzengiAutoTradeConfig,
+  DzengiBalanceInfo,
+  DzengiMarketMode,
+  DzengiOpenPosition,
+  DzengiTradeExecutionLog,
+  DzengiTradeRule,
+  resolveDzengiOrderSymbol,
+  StrategyId,
+} from '../types/crypto.ts';
+
+interface DzengiSymbolRule {
+  symbol: string;
+  marketType: 'SPOT' | 'LEVERAGE';
+  minQty: number;
+  maxQty: number;
+  stepSize: number;
+  minNotional: number;
+  tickSize: number;
+  baseAssetPrecision: number;
+  quotePrecision: number;
+  minSLGap?: number;
+  maxSLGap?: number;
+  minTPGap?: number;
+  maxTPGap?: number;
+}
+
+const EXCHANGE_INFO_TTL_MS = 15 * 60 * 1000;
+const TIME_OFFSET_TTL_MS = 5 * 60 * 1000;
+
+let cachedSymbolRules: { updatedAt: number; map: Map<string, DzengiSymbolRule> } | null = null;
+let cachedTimeOffset: { updatedAt: number; offsetMs: number } | null = null;
+
+function getDzengiBaseUrl(): string {
+  const isDemo = String(process.env.DZENGI_DEMO || '').toLowerCase() === 'true';
+  return isDemo ? 'https://demo-api-adapter.dzengi.com' : 'https://api-adapter.dzengi.com';
+}
+
+function getDzengiCredentials(): { apiKey: string; apiSecret: string } | null {
+  const apiKey = (process.env.DZENGI_API_KEY || '').trim();
+  const apiSecret = (process.env.DZENGI_API_SECRET || '').trim();
+  if (!apiKey || !apiSecret) return null;
+  return { apiKey, apiSecret };
+}
+
+export function isDzengiTradingConfigured(): { configured: boolean; demo: boolean } {
+  return {
+    configured: getDzengiCredentials() !== null,
+    demo: String(process.env.DZENGI_DEMO || '').toLowerCase() === 'true',
+  };
+}
+
+async function getServerTimeOffsetMs(): Promise<number> {
+  if (cachedTimeOffset && Date.now() - cachedTimeOffset.updatedAt < TIME_OFFSET_TTL_MS) {
+    return cachedTimeOffset.offsetMs;
+  }
+  try {
+    const t0 = Date.now();
+    const res = await fetch(`${getDzengiBaseUrl()}/api/v1/time`, {
+      headers: { Accept: 'application/json' },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const serverTime = Number(data?.serverTime);
+      if (!isNaN(serverTime) && serverTime > 0) {
+        const t1 = Date.now();
+        const offsetMs = serverTime - Math.round((t0 + t1) / 2);
+        cachedTimeOffset = { updatedAt: Date.now(), offsetMs };
+        return offsetMs;
+      }
+    }
+  } catch {
+    // ignore transient time sync error
+  }
+  return cachedTimeOffset?.offsetMs ?? 0;
+}
+
+function buildSortedSignedQuery(
+  rawParams: Record<string, string | number | boolean | undefined>,
+  apiSecret: string
+): string {
+  const keys = Object.keys(rawParams)
+    .filter((k) => rawParams[k] !== undefined && rawParams[k] !== null && rawParams[k] !== '')
+    .sort();
+  const search = new URLSearchParams();
+  for (const k of keys) {
+    search.append(k, String(rawParams[k]));
+  }
+  const unsigned = search.toString();
+  const signature = crypto.createHmac('sha256', apiSecret).update(unsigned).digest('hex');
+  return unsigned ? `${unsigned}&signature=${signature}` : `signature=${signature}`;
+}
+
+async function dzengiSignedRequest<T = any>(
+  method: 'GET' | 'POST' | 'DELETE',
+  endpoint: string,
+  params: Record<string, string | number | boolean | undefined> = {}
+): Promise<T> {
+  const creds = getDzengiCredentials();
+  if (!creds) {
+    throw new Error('DZENGI_API_KEY / DZENGI_API_SECRET не настроены на сервере');
+  }
+
+  const offsetMs = await getServerTimeOffsetMs();
+  const payloadParams: Record<string, string | number | boolean | undefined> = {
+    ...params,
+    recvWindow: 10000,
+    timestamp: Date.now() + offsetMs,
+  };
+  const signedString = buildSortedSignedQuery(payloadParams, creds.apiSecret);
+  const baseUrl = getDzengiBaseUrl();
+
+  const headers: Record<string, string> = {
+    'X-MBX-APIKEY': creds.apiKey,
+    Accept: 'application/json',
+  };
+
+  let url = `${baseUrl}${endpoint}`;
+  let body: string | undefined;
+
+  if (method === 'GET' || method === 'DELETE') {
+    url = `${url}?${signedString}`;
+  } else {
+    headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    body = signedString;
+  }
+
+  const res = await fetch(url, {
+    method,
+    headers,
+    body,
+  });
+
+  const text = await res.text();
+  let json: any = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+
+  if (!res.ok) {
+    const errMsg = json?.msg || json?.message || json?.error || text || `HTTP ${res.status}`;
+    throw new Error(`Dzengi API (${res.status}): ${errMsg}`);
+  }
+
+  return json as T;
+}
+
+export async function getDzengiSymbolRulesMap(): Promise<Map<string, DzengiSymbolRule>> {
+  if (cachedSymbolRules && Date.now() - cachedSymbolRules.updatedAt < EXCHANGE_INFO_TTL_MS) {
+    return cachedSymbolRules.map;
+  }
+
+  const res = await fetch(`${getDzengiBaseUrl()}/api/v1/exchangeInfo`, {
+    headers: { Accept: 'application/json' },
+  });
+  if (!res.ok) {
+    if (cachedSymbolRules) return cachedSymbolRules.map;
+    throw new Error(`Dzengi exchangeInfo HTTP ${res.status}`);
+  }
+
+  const data = await res.json();
+  const map = new Map<string, DzengiSymbolRule>();
+  for (const s of data?.symbols || []) {
+    const lotFilter = (s.filters || []).find((f: any) => f.filterType === 'LOT_SIZE');
+    const minNotionalFilter = (s.filters || []).find(
+      (f: any) => f.filterType === 'MIN_NOTIONAL'
+    );
+    map.set(s.symbol, {
+      symbol: s.symbol,
+      marketType: s.marketType === 'LEVERAGE' ? 'LEVERAGE' : 'SPOT',
+      minQty: parseFloat(lotFilter?.minQty || '0.0001') || 0.0001,
+      maxQty: parseFloat(lotFilter?.maxQty || '1000000') || 1000000,
+      stepSize: parseFloat(lotFilter?.stepSize || '0.0001') || 0.0001,
+      minNotional: parseFloat(minNotionalFilter?.minNotional || '5') || 5,
+      tickSize: parseFloat(s.tickSize || '0.01') || 0.01,
+      baseAssetPrecision: Number(s.baseAssetPrecision ?? 4),
+      quotePrecision: Number(s.quotePrecision ?? 2),
+      minSLGap: typeof s.minSLGap === 'number' ? s.minSLGap : undefined,
+      maxSLGap: typeof s.maxSLGap === 'number' ? s.maxSLGap : undefined,
+      minTPGap: typeof s.minTPGap === 'number' ? s.minTPGap : undefined,
+      maxTPGap: typeof s.maxTPGap === 'number' ? s.maxTPGap : undefined,
+    });
+  }
+
+  cachedSymbolRules = { updatedAt: Date.now(), map };
+  return map;
+}
+
+function decimalsFromStep(step: number): number {
+  const s = step.toString();
+  if (s.includes('e-')) {
+    return Number(s.split('e-')[1]) || 4;
+  }
+  const parts = s.split('.');
+  return parts[1] ? parts[1].length : 0;
+}
+
+function floorToStep(value: number, step: number, maxDecimals: number = 8): number {
+  if (!step || step <= 0) return value;
+  const inv = Math.round(1 / step);
+  const dec = Math.min(maxDecimals, decimalsFromStep(step));
+  const floored = Math.floor(value * inv + 1e-9) / inv;
+  return Number(floored.toFixed(dec));
+}
+
+function roundToTick(value: number, tick: number, maxDecimals: number = 6): number {
+  if (!tick || tick <= 0) return value;
+  const dec = Math.min(maxDecimals, decimalsFromStep(tick));
+  const rounded = Math.round(value / tick) * tick;
+  return Number(rounded.toFixed(dec));
+}
+
+function mapDzengiSymbolToAppSymbol(dzSym: string): CryptoSymbol | undefined {
+  const found = CRYPTO_ASSETS.find(
+    (a) =>
+      a.dzengiTradeLeverage === dzSym ||
+      a.dzengiTradeSpot === dzSym ||
+      a.dzengiSymbol === dzSym
+  );
+  return found?.symbol;
+}
+
+export async function fetchDzengiAccountSummary(): Promise<DzengiAccountSummary> {
+  const raw = await dzengiSignedRequest<any>('GET', '/api/v2/account', {
+    showZeroBalance: true,
+  });
+
+  const rawBalances = Array.isArray(raw?.balances) ? raw.balances : [];
+  const balances: DzengiBalanceInfo[] = rawBalances
+    .map((b: any) => ({
+      asset: String(b.asset || b.currency || ''),
+      free: parseFloat(b.free ?? b.available ?? '0') || 0,
+      locked: parseFloat(b.locked ?? b.reserved ?? '0') || 0,
+      accountId: b.accountId ? String(b.accountId) : undefined,
+    }))
+    .filter((b: DzengiBalanceInfo) => b.asset.length > 0 && (b.free > 0 || b.locked > 0 || b.asset.includes('USD')));
+
+  const usdBal = balances.find((b) => b.asset === 'USD');
+  const usdLevBal = balances.find((b) => b.asset === 'USD_LEVERAGE');
+  const usdtBal = balances.find((b) => b.asset === 'USDT');
+
+  const usdFree = (usdBal?.free ?? 0) > 0 ? usdBal!.free : usdLevBal?.free ?? usdtBal?.free ?? 0;
+  const usdLocked = (usdBal?.locked ?? 0) + (usdLevBal?.locked ?? 0);
+  const leverageUsdFree = usdLevBal?.free ?? usdBal?.free ?? 0;
+  const leverageAccountId =
+    usdLevBal?.accountId ||
+    usdBal?.accountId ||
+    (raw?.accountId ? String(raw.accountId) : undefined);
+
+  return {
+    usdFree,
+    usdLocked,
+    leverageUsdFree,
+    leverageAccountId,
+    accountType: raw?.accountType ? String(raw.accountType) : undefined,
+    canTrade: typeof raw?.canTrade === 'boolean' ? raw.canTrade : true,
+    balances,
+    updatedAt: Date.now(),
+  };
+}
+
+export async function fetchDzengiLeverageSettings(
+  dzengiSymbol: string
+): Promise<{ values: number[]; currentValue?: number }> {
+  try {
+    const raw = await dzengiSignedRequest<any>('GET', '/api/v2/leverageSettings', {
+      symbol: dzengiSymbol,
+    });
+    const values: number[] = Array.isArray(raw?.values)
+      ? raw.values.map((v: any) => Number(v)).filter((n: number) => !isNaN(n) && n >= 1)
+      : [];
+    const currentValue = typeof raw?.value === 'number' ? raw.value : undefined;
+    return { values, currentValue };
+  } catch {
+    return { values: [] };
+  }
+}
+
+export async function fetchDzengiOpenPositions(): Promise<DzengiOpenPosition[]> {
+  const raw = await dzengiSignedRequest<any>('GET', '/api/v2/tradingPositions', {});
+  const list = Array.isArray(raw?.positions)
+    ? raw.positions
+    : Array.isArray(raw)
+    ? raw
+    : [];
+
+  return list.map((p: any) => {
+    const qty = parseFloat(p.openQuantity ?? p.quantity ?? '0') || 0;
+    const rawSide = String(p.side || '').toUpperCase();
+    const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || qty < 0;
+    const sym = String(p.symbol || '');
+    return {
+      positionId: String(p.positionId ?? p.id ?? ''),
+      symbol: sym,
+      appSymbol: mapDzengiSymbolToAppSymbol(sym),
+      side: isShort ? 'SHORT' : 'LONG',
+      quantity: Math.abs(qty),
+      openPrice: parseFloat(p.openPrice ?? p.entryPrice ?? '0') || 0,
+      currentPrice: p.currentPrice !== undefined ? parseFloat(p.currentPrice) : undefined,
+      leverage: p.leverage !== undefined ? Number(p.leverage) : undefined,
+      marginUsd: p.cost !== undefined ? parseFloat(p.cost) : undefined,
+      unrealizedPnl:
+        p.upl !== undefined
+          ? parseFloat(p.upl)
+          : p.unrealizedProfit !== undefined
+          ? parseFloat(p.unrealizedProfit)
+          : undefined,
+      stopLoss: p.stopLoss !== undefined && p.stopLoss !== null ? parseFloat(p.stopLoss) : null,
+      takeProfit:
+        p.takeProfit !== undefined && p.takeProfit !== null ? parseFloat(p.takeProfit) : null,
+      accountId: p.accountId ? String(p.accountId) : undefined,
+      openTimestamp: p.openTimestamp ? Number(p.openTimestamp) : undefined,
+    };
+  });
+}
+
+export async function closeDzengiPositionById(
+  positionId: string
+): Promise<{ ok: boolean; result?: any; error?: string }> {
+  try {
+    if (!positionId || positionId.trim().length === 0) {
+      return { ok: false, error: 'Не указан positionId для закрытия' };
+    }
+    const result = await dzengiSignedRequest<any>('POST', '/api/v2/closeTradingPosition', {
+      positionId: positionId.trim(),
+    });
+    return { ok: true, result };
+  } catch (err: any) {
+    return { ok: false, error: err?.message || 'Ошибка закрытия позиции на Dzengi' };
+  }
+}
+
+export interface ExecuteDzengiTradeInput {
+  symbol: CryptoSymbol;
+  strategyId: StrategyId;
+  signalType: string;
+  side: 'BUY' | 'SELL';
+  marketMode: DzengiMarketMode;
+  leverage: number;
+  maxUsdPercent: number;
+  currentPrice: number;
+  attachSlTp: boolean;
+  stopLoss?: number;
+  targetPrice?: number;
+  dryRun: boolean;
+  maxConcurrentExposurePercent: number;
+  previewAccountUsd?: number;
+}
+
+export async function executeDzengiTradeOrder(
+  input: ExecuteDzengiTradeInput
+): Promise<DzengiTradeExecutionLog> {
+  const resolved = resolveDzengiOrderSymbol(input.symbol, input.marketMode);
+  const now = Date.now();
+  const baseLog: Omit<DzengiTradeExecutionLog, 'id' | 'status' | 'message'> = {
+    timestamp: now,
+    symbol: input.symbol,
+    dzengiSymbol: resolved?.dzengiSymbol || input.symbol,
+    strategyId: input.strategyId,
+    signalType: input.signalType,
+    action: 'OPEN',
+    side: input.side,
+    marketMode: resolved?.effectiveMode || input.marketMode,
+    leverage: input.marketMode === 'LEVERAGE' ? Math.max(1, Math.round(input.leverage)) : 1,
+    maxUsdPercent: input.maxUsdPercent,
+    marginUsd: 0,
+    notionalUsd: 0,
+    quantity: 0,
+    price: input.currentPrice,
+    stopLoss: input.stopLoss ?? null,
+    takeProfit: input.targetPrice ?? null,
+  };
+
+  if (!resolved) {
+    return {
+      ...baseLog,
+      id: `dz-skip-${now}-${input.symbol}`,
+      status: 'SKIPPED',
+      message: `${input.symbol} не торгуется на Dzengi (доступен только для аналитики/сигналов)`,
+    };
+  }
+
+  const credsConfigured = isDzengiTradingConfigured().configured;
+  if (!input.dryRun && !credsConfigured) {
+    return {
+      ...baseLog,
+      id: `dz-err-${now}-${input.symbol}`,
+      status: 'ERROR',
+      message: 'DZENGI_API_KEY / DZENGI_API_SECRET не заданы в Secrets сервера',
+    };
+  }
+
+  try {
+    const rulesMap = await getDzengiSymbolRulesMap();
+    const symRule = rulesMap.get(resolved.dzengiSymbol);
+    if (!symRule) {
+      return {
+        ...baseLog,
+        id: `dz-err-${now}-${input.symbol}`,
+        status: 'ERROR',
+        message: `Инструмент ${resolved.dzengiSymbol} не найден в спецификации Dzengi`,
+      };
+    }
+
+    let usdFree = input.previewAccountUsd ?? 1000;
+    let leverageAccountId: string | undefined;
+    let openPositions: DzengiOpenPosition[] = [];
+
+    if (credsConfigured) {
+      const account = await fetchDzengiAccountSummary();
+      usdFree =
+        resolved.effectiveMode === 'LEVERAGE' && account.leverageUsdFree > 0
+          ? account.leverageUsdFree
+          : account.usdFree;
+      leverageAccountId = account.leverageAccountId;
+      if (resolved.effectiveMode === 'LEVERAGE') {
+        openPositions = await fetchDzengiOpenPositions().catch(() => []);
+      }
+    }
+
+    if (usdFree <= 0) {
+      return {
+        ...baseLog,
+        id: `dz-skip-${now}-${input.symbol}`,
+        status: 'SKIPPED',
+        message: 'Доступный USD баланс на счёте Dzengi равен 0',
+      };
+    }
+
+    // Проверка дублирующей позиции по тому же инструменту и суммарного риска
+    if (resolved.effectiveMode === 'LEVERAGE') {
+      const existingSame = openPositions.find(
+        (p) => p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol
+      );
+      if (existingSame) {
+        return {
+          ...baseLog,
+          id: `dz-skip-${now}-${input.symbol}`,
+          status: 'SKIPPED',
+          message: `Уже открыта позиция ${existingSame.side} по ${resolved.dzengiSymbol} (#${existingSame.positionId})`,
+        };
+      }
+
+      const usedMargin = openPositions.reduce(
+        (acc, p) =>
+          acc + (p.marginUsd ?? (p.quantity * p.openPrice) / Math.max(1, p.leverage || 10)),
+        0
+      );
+      const totalEquity = usdFree + usedMargin;
+      const requestedMargin = usdFree * (Math.max(1, Math.min(100, input.maxUsdPercent)) / 100);
+      if (
+        totalEquity > 0 &&
+        ((usedMargin + requestedMargin) / totalEquity) * 100 >
+          input.maxConcurrentExposurePercent
+      ) {
+        return {
+          ...baseLog,
+          id: `dz-skip-${now}-${input.symbol}`,
+          status: 'SKIPPED',
+          message: `Превышен лимит суммарной загрузки депозита (${input.maxConcurrentExposurePercent}%)`,
+        };
+      }
+    }
+
+    let effectiveLeverage =
+      resolved.effectiveMode === 'LEVERAGE' ? Math.max(1, Math.round(input.leverage)) : 1;
+
+    if (credsConfigured && resolved.effectiveMode === 'LEVERAGE') {
+      const levSettings = await fetchDzengiLeverageSettings(resolved.dzengiSymbol);
+      if (levSettings.values.length > 0 && !levSettings.values.includes(effectiveLeverage)) {
+        const lowerOrEq = levSettings.values.filter((v) => v <= effectiveLeverage);
+        effectiveLeverage =
+          lowerOrEq.length > 0
+            ? Math.max(...lowerOrEq)
+            : Math.min(...levSettings.values);
+      }
+    }
+
+    const clampedPct = Math.max(1, Math.min(100, input.maxUsdPercent));
+    const marginUsd = Number((usdFree * (clampedPct / 100)).toFixed(2));
+    const notionalUsd = Number((marginUsd * effectiveLeverage).toFixed(2));
+    const safePrice = input.currentPrice > 0 ? input.currentPrice : 0;
+
+    if (safePrice <= 0) {
+      return {
+        ...baseLog,
+        id: `dz-err-${now}-${input.symbol}`,
+        status: 'ERROR',
+        message: 'Некорректная текущая цена для расчёта объёма',
+      };
+    }
+
+    const rawQty = notionalUsd / safePrice;
+    const qty = floorToStep(rawQty, symRule.stepSize, symRule.baseAssetPrecision);
+    const actualNotional = Number((qty * safePrice).toFixed(2));
+
+    if (qty < symRule.minQty || actualNotional < symRule.minNotional) {
+      return {
+        ...baseLog,
+        leverage: effectiveLeverage,
+        marginUsd,
+        notionalUsd: actualNotional,
+        quantity: qty,
+        id: `dz-skip-${now}-${input.symbol}`,
+        status: 'SKIPPED',
+        message: `Объём ${qty} ($${actualNotional.toFixed(2)}) меньше минимума Dzengi (minQty ${symRule.minQty}, minNotional $${symRule.minNotional})`,
+      };
+    }
+
+    const finalQty = Math.min(qty, symRule.maxQty);
+    let roundedSl: number | undefined;
+    let roundedTp: number | undefined;
+
+    if (input.attachSlTp && resolved.effectiveMode === 'LEVERAGE') {
+      if (typeof input.stopLoss === 'number' && input.stopLoss > 0) {
+        const validSlSide =
+          (input.side === 'BUY' && input.stopLoss < safePrice) ||
+          (input.side === 'SELL' && input.stopLoss > safePrice);
+        if (validSlSide) {
+          roundedSl = roundToTick(input.stopLoss, symRule.tickSize, symRule.quotePrecision);
+        }
+      }
+      if (typeof input.targetPrice === 'number' && input.targetPrice > 0) {
+        const validTpSide =
+          (input.side === 'BUY' && input.targetPrice > safePrice) ||
+          (input.side === 'SELL' && input.targetPrice < safePrice);
+        if (validTpSide) {
+          roundedTp = roundToTick(input.targetPrice, symRule.tickSize, symRule.quotePrecision);
+        }
+      }
+    }
+
+    if (input.dryRun) {
+      return {
+        ...baseLog,
+        id: `dz-sim-${now}-${input.symbol}`,
+        leverage: effectiveLeverage,
+        marginUsd,
+        notionalUsd: actualNotional,
+        quantity: finalQty,
+        stopLoss: roundedSl ?? null,
+        takeProfit: roundedTp ?? null,
+        status: 'SIMULATED',
+        message: `Симуляция: ${input.side} ${finalQty} ${resolved.dzengiSymbol} (${effectiveLeverage}x, маржа $${marginUsd.toFixed(2)} = ${clampedPct}% от $${usdFree.toFixed(2)})`,
+      };
+    }
+
+    const orderParams: Record<string, string | number | boolean | undefined> = {
+      symbol: resolved.dzengiSymbol,
+      side: input.side,
+      type: 'MARKET',
+      quantity: finalQty,
+    };
+
+    if (resolved.effectiveMode === 'LEVERAGE') {
+      orderParams.leverage = effectiveLeverage;
+      if (leverageAccountId) {
+        orderParams.accountId = leverageAccountId;
+      }
+      if (roundedSl !== undefined) {
+        orderParams.stopLoss = roundedSl;
+      }
+      if (roundedTp !== undefined) {
+        orderParams.takeProfit = roundedTp;
+      }
+    }
+
+    const orderRes = await dzengiSignedRequest<any>('POST', '/api/v2/order', orderParams);
+    const orderId = String(orderRes?.orderId ?? orderRes?.id ?? orderRes?.positionId ?? '');
+
+    return {
+      ...baseLog,
+      id: `dz-live-${now}-${input.symbol}`,
+      leverage: effectiveLeverage,
+      marginUsd,
+      notionalUsd: actualNotional,
+      quantity: finalQty,
+      stopLoss: roundedSl ?? null,
+      takeProfit: roundedTp ?? null,
+      orderId,
+      status: 'EXECUTED',
+      message: `Ордер исполнен: ${input.side} ${finalQty} ${resolved.dzengiSymbol} (${effectiveLeverage}x, маржа $${marginUsd.toFixed(2)})`,
+    };
+  } catch (err: any) {
+    return {
+      ...baseLog,
+      id: `dz-err-${now}-${input.symbol}`,
+      status: 'ERROR',
+      message: err?.message || 'Ошибка отправки ордера на Dzengi',
+    };
+  }
+}
+
+export async function closeMatchingDzengiPositions(params: {
+  symbol: CryptoSymbol;
+  strategyId: StrategyId;
+  signalType: string;
+  dryRun: boolean;
+  marketMode: DzengiMarketMode;
+}): Promise<DzengiTradeExecutionLog[]> {
+  const resolved = resolveDzengiOrderSymbol(params.symbol, params.marketMode);
+  if (!resolved || resolved.effectiveMode !== 'LEVERAGE') return [];
+  const now = Date.now();
+
+  if (params.dryRun) {
+    return [
+      {
+        id: `dz-sim-close-${now}-${params.symbol}`,
+        timestamp: now,
+        symbol: params.symbol,
+        dzengiSymbol: resolved.dzengiSymbol,
+        strategyId: params.strategyId,
+        signalType: params.signalType,
+        action: 'CLOSE',
+        side: 'CLOSE',
+        marketMode: 'LEVERAGE',
+        leverage: 1,
+        maxUsdPercent: 0,
+        marginUsd: 0,
+        notionalUsd: 0,
+        quantity: 0,
+        price: 0,
+        status: 'SIMULATED',
+        message: `Симуляция закрытия позиции по ${resolved.dzengiSymbol} (${params.signalType})`,
+      },
+    ];
+  }
+
+  if (!isDzengiTradingConfigured().configured) return [];
+
+  try {
+    const positions = await fetchDzengiOpenPositions();
+    const matching = positions.filter(
+      (p) => p.symbol === resolved.dzengiSymbol || p.appSymbol === params.symbol
+    );
+    const logs: DzengiTradeExecutionLog[] = [];
+    for (const pos of matching) {
+      const closed = await closeDzengiPositionById(pos.positionId);
+      logs.push({
+        id: `dz-close-${now}-${pos.positionId}`,
+        timestamp: Date.now(),
+        symbol: params.symbol,
+        dzengiSymbol: pos.symbol,
+        strategyId: params.strategyId,
+        signalType: params.signalType,
+        action: 'CLOSE',
+        side: 'CLOSE',
+        marketMode: 'LEVERAGE',
+        leverage: pos.leverage || 1,
+        maxUsdPercent: 0,
+        marginUsd: pos.marginUsd || 0,
+        notionalUsd: pos.quantity * (pos.currentPrice || pos.openPrice),
+        quantity: pos.quantity,
+        price: pos.currentPrice || pos.openPrice,
+        orderId: pos.positionId,
+        status: closed.ok ? 'EXECUTED' : 'ERROR',
+        message: closed.ok
+          ? `Позиция #${pos.positionId} (${pos.symbol}) закрыта по сигналу ${params.signalType}`
+          : closed.error || 'Ошибка закрытия позиции',
+      });
+    }
+    return logs;
+  } catch (err: any) {
+    return [
+      {
+        id: `dz-close-err-${now}-${params.symbol}`,
+        timestamp: now,
+        symbol: params.symbol,
+        dzengiSymbol: resolved.dzengiSymbol,
+        strategyId: params.strategyId,
+        signalType: params.signalType,
+        action: 'CLOSE',
+        side: 'CLOSE',
+        marketMode: 'LEVERAGE',
+        leverage: 1,
+        maxUsdPercent: 0,
+        marginUsd: 0,
+        notionalUsd: 0,
+        quantity: 0,
+        price: 0,
+        status: 'ERROR',
+        message: err?.message || 'Не удалось проверить открытые позиции для закрытия',
+      },
+    ];
+  }
+}
+
+export function sanitizeDzengiTradeConfig(
+  raw: any,
+  fallback: DzengiAutoTradeConfig = DEFAULT_DZENGI_TRADE_CONFIG
+): DzengiAutoTradeConfig {
+  if (!raw || typeof raw !== 'object') return fallback;
+  const minScore =
+    raw.minConfluenceScore === 2 || raw.minConfluenceScore === 3 ? raw.minConfluenceScore : 1;
+  const maxExposure = Math.max(
+    5,
+    Math.min(100, Number(raw.maxConcurrentExposurePercent) || fallback.maxConcurrentExposurePercent)
+  );
+
+  const validRules: DzengiTradeRule[] = [];
+  const hasExplicitRules = Array.isArray(raw.rules);
+  if (hasExplicitRules) {
+    for (const r of raw.rules.slice(0, 20)) {
+      if (!r || typeof r !== 'object') continue;
+      const symExists = CRYPTO_ASSETS.some((a) => a.symbol === r.symbol);
+      if (!symExists) continue;
+      const strategyId: StrategyId =
+        r.strategyId === 'rsi_bb' || r.strategyId === 'bj_bot' || r.strategyId === 'kea_alpha'
+          ? r.strategyId
+          : 'bj_bot';
+      const requestedMode: DzengiMarketMode = r.marketMode === 'SPOT' ? 'SPOT' : 'LEVERAGE';
+      const resolved = resolveDzengiOrderSymbol(r.symbol, requestedMode);
+      if (!resolved) continue;
+      validRules.push({
+        id: typeof r.id === 'string' && r.id.length > 0 ? r.id.slice(0, 64) : `rule-${Date.now()}-${validRules.length}`,
+        symbol: r.symbol,
+        strategyId,
+        marketMode: resolved.effectiveMode,
+        leverage:
+          resolved.effectiveMode === 'LEVERAGE'
+            ? Math.max(1, Math.min(50, Math.round(Number(r.leverage) || 10)))
+            : 1,
+        maxUsdPercent: Math.max(1, Math.min(100, Math.round(Number(r.maxUsdPercent) || 10))),
+        enabled: r.enabled !== false,
+        attachSlTp: r.attachSlTp !== false,
+        closeOnExitSignal: r.closeOnExitSignal !== false,
+      });
+    }
+  }
+
+  return {
+    enabled: Boolean(raw.enabled),
+    dryRun: raw.dryRun !== false,
+    minConfluenceScore: minScore,
+    maxConcurrentExposurePercent: maxExposure,
+    rules: hasExplicitRules ? validRules : fallback.rules,
+  };
+}

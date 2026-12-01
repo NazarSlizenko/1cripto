@@ -28,7 +28,12 @@ export const requireAuth = async (
     req.user = decodedToken;
 
     if (decodedToken.uid) {
-      await getOrCreateUser(decodedToken.uid, decodedToken.email || '');
+      await getOrCreateUser(decodedToken.uid, decodedToken.email || '').catch((dbErr) => {
+        console.warn(
+          '[Auth] Non-fatal DB user sync skipped:',
+          String((dbErr as any)?.cause?.message || (dbErr as any)?.message || dbErr)
+        );
+      });
     }
 
     next();

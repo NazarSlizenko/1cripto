@@ -17,6 +17,12 @@ import {
   Candle,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  DEFAULT_DZENGI_TRADE_CONFIG,
+  DzengiAccountSummary,
+  DzengiAutoTradeConfig,
+  DzengiMarketMode,
+  DzengiOpenPosition,
+  DzengiTradeExecutionLog,
   ExchangeId,
   formatCryptoPrice,
   getAssetExchangeName,
@@ -25,6 +31,7 @@ import {
   KeaBarPoint,
   KeaConfig,
   RsiBbStrategyConfig,
+  StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
   TelegramConfig,
@@ -213,6 +220,51 @@ export default function App() {
     >
   >({});
 
+  // Состояние торгового прокси Dzengi (ключи хранятся только на сервере в process.env)
+  const [dzengiConfigured, setDzengiConfigured] = useState<boolean>(false);
+  const [dzengiDemo, setDzengiDemo] = useState<boolean>(false);
+  const [dzengiLoading, setDzengiLoading] = useState<boolean>(false);
+  const [dzengiSaving, setDzengiSaving] = useState<boolean>(false);
+  const [dzengiAccount, setDzengiAccount] = useState<DzengiAccountSummary | null>(null);
+  const [dzengiPositions, setDzengiPositions] = useState<DzengiOpenPosition[]>([]);
+  const [dzengiLogs, setDzengiLogs] = useState<DzengiTradeExecutionLog[]>([]);
+  const [dzengiAccountError, setDzengiAccountError] = useState<string | null>(null);
+  const [dzengiFeedback, setDzengiFeedback] = useState<{
+    type: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [dzengiConfig, setDzengiConfig] = useState<DzengiAutoTradeConfig>(
+    DEFAULT_DZENGI_TRADE_CONFIG
+  );
+
+  const fetchDzengiStatus = useCallback(async (tokenOverride?: string) => {
+    const token = tokenOverride || idTokenRef.current;
+    if (!token) return;
+    setDzengiLoading(true);
+    try {
+      const res = await fetch('/api/dzengi/status', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => null);
+        if (err?.error) setDzengiAccountError(err.error);
+        return;
+      }
+      const data = await res.json();
+      setDzengiConfigured(Boolean(data.configured));
+      setDzengiDemo(Boolean(data.demo));
+      if (data.config) setDzengiConfig(data.config);
+      if (Array.isArray(data.logs)) setDzengiLogs(data.logs);
+      setDzengiAccount(data.account || null);
+      setDzengiPositions(Array.isArray(data.positions) ? data.positions : []);
+      setDzengiAccountError(data.accountError || null);
+    } catch {
+      // ignore transient network error
+    } finally {
+      setDzengiLoading(false);
+    }
+  }, []);
+
   const fetchServerStats30m = useCallback(async (token: string) => {
     try {
       const res = await fetch('/api/stats/30m', {
@@ -273,14 +325,14 @@ export default function App() {
           }
         }
 
-        await fetchServerStats30m(token);
+        await Promise.all([fetchServerStats30m(token), fetchDzengiStatus(token)]);
       } catch {
         // ignore network error
       }
     });
 
     return () => unsubscribe();
-  }, [fetchServerStats30m]);
+  }, [fetchServerStats30m, fetchDzengiStatus]);
 
   // Периодическое обновление накопленной 30m статистики и статусов отправки в ТГ из бэкенда раз в 20 сек
   useEffect(() => {
@@ -289,7 +341,7 @@ export default function App() {
       try {
         const token = await authUser.getIdToken();
         idTokenRef.current = token;
-        await fetchServerStats30m(token);
+        await Promise.all([fetchServerStats30m(token), fetchDzengiStatus(token)]);
         const stateRes = await fetch('/api/bot/state', {
           headers: { Authorization: `Bearer ${token}` },
         });
@@ -313,7 +365,7 @@ export default function App() {
       }
     }, 20000);
     return () => clearInterval(timer);
-  }, [authUser, fetchServerStats30m]);
+  }, [authUser, fetchServerStats30m, fetchDzengiStatus]);
 
   const handleSignInGoogle = async () => {
     try {
@@ -328,6 +380,8 @@ export default function App() {
       idTokenRef.current = null;
       await signOut(auth);
       setDbStats30mBySymbol({});
+      setDzengiAccount(null);
+      setDzengiPositions([]);
     } catch {
       // ignore
     }
@@ -434,6 +488,140 @@ export default function App() {
       localStorage.setItem(STORAGE_KEY_TG, JSON.stringify(cfg));
     } catch {
       // ignore
+    }
+  };
+
+  const handleUpdateDzengiConfig = async (cfg: DzengiAutoTradeConfig) => {
+    setDzengiConfig(cfg);
+    setDzengiFeedback(null);
+    const token = idTokenRef.current;
+    if (!token) return;
+    setDzengiSaving(true);
+    try {
+      const res = await fetch('/api/dzengi/config', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(cfg),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.config) {
+        setDzengiConfig(data.config);
+      } else if (data?.error) {
+        setDzengiFeedback({ type: 'error', message: data.error });
+      }
+    } catch {
+      setDzengiFeedback({ type: 'error', message: 'Ошибка сохранения настроек Dzengi' });
+    } finally {
+      setDzengiSaving(false);
+    }
+  };
+
+  const handleFetchDzengiLeverage = useCallback(
+    async (sym: CryptoSymbol, mode: DzengiMarketMode) => {
+      const token = idTokenRef.current;
+      if (!token) return { values: mode === 'LEVERAGE' ? [2, 5, 10, 20] : [1] };
+      const res = await fetch(
+        `/api/dzengi/leverage-settings?symbol=${encodeURIComponent(sym)}&marketMode=${mode}`,
+        { headers: { Authorization: `Bearer ${token}` } }
+      );
+      if (!res.ok) return { values: mode === 'LEVERAGE' ? [2, 5, 10, 20] : [1] };
+      return res.json();
+    },
+    []
+  );
+
+  const handleManualDzengiOrder = async (payload: {
+    symbol: CryptoSymbol;
+    strategyId: StrategyId;
+    side: 'BUY' | 'SELL';
+    marketMode: DzengiMarketMode;
+    leverage: number;
+    maxUsdPercent: number;
+    attachSlTp: boolean;
+    dryRun: boolean;
+  }) => {
+    const token = idTokenRef.current;
+    if (!token) return;
+    setDzengiFeedback(null);
+    try {
+      const refCandles = candlesBySymbol[payload.symbol];
+      const latestPx =
+        payload.symbol === symbol && spotTicker.price > 0
+          ? spotTicker.price
+          : refCandles && refCandles.length > 0
+          ? refCandles[refCandles.length - 1].close
+          : 0;
+      const matchingSig = allSignals.find(
+        (s) =>
+          s.symbol === payload.symbol &&
+          ((payload.strategyId === 'bj_bot' && s.strategyName === 'Bj Bot') ||
+            (payload.strategyId === 'kea_alpha' && s.strategyName === 'KEA-30m') ||
+            (payload.strategyId === 'rsi_bb' && s.strategyName === 'RSI+BB'))
+      );
+
+      const res = await fetch('/api/dzengi/order', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          ...payload,
+          price: latestPx,
+          stopLoss: matchingSig?.stopPrice,
+          targetPrice: matchingSig?.targetPrice,
+        }),
+      });
+      const data = await res.json().catch(() => null);
+      if (data?.log) {
+        setDzengiLogs((prev) => [data.log, ...prev].slice(0, 30));
+        setDzengiFeedback({
+          type: data.ok ? 'success' : 'error',
+          message: data.log.message,
+        });
+        await fetchDzengiStatus(token);
+      } else {
+        setDzengiFeedback({
+          type: 'error',
+          message: data?.error || 'Ошибка отправки ордера',
+        });
+      }
+    } catch {
+      setDzengiFeedback({ type: 'error', message: 'Ошибка сети при отправке ордера' });
+    }
+  };
+
+  const handleCloseDzengiPosition = async (positionId: string) => {
+    const token = idTokenRef.current;
+    if (!token) return;
+    setDzengiFeedback(null);
+    try {
+      const res = await fetch('/api/dzengi/close-position', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ positionId }),
+      });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.ok) {
+        setDzengiFeedback({
+          type: 'success',
+          message: `Позиция #${positionId} закрыта на Dzengi`,
+        });
+        await fetchDzengiStatus(token);
+      } else {
+        setDzengiFeedback({
+          type: 'error',
+          message: data?.error || 'Не удалось закрыть позицию',
+        });
+      }
+    } catch {
+      setDzengiFeedback({ type: 'error', message: 'Ошибка сети при закрытии позиции' });
     }
   };
 
@@ -1394,6 +1582,22 @@ export default function App() {
             stats30mBySymbol={stats30mBySymbol}
             trend4hBySymbol={trend4hLatestBySymbol}
             timeframe={timeframe}
+            isAuthenticated={Boolean(authUser)}
+            dzengiConfigured={dzengiConfigured}
+            dzengiDemo={dzengiDemo}
+            dzengiLoading={dzengiLoading}
+            dzengiSaving={dzengiSaving}
+            dzengiAccount={dzengiAccount}
+            dzengiPositions={dzengiPositions}
+            dzengiLogs={dzengiLogs}
+            dzengiAccountError={dzengiAccountError}
+            dzengiFeedback={dzengiFeedback}
+            dzengiConfig={dzengiConfig}
+            onUpdateDzengiConfig={handleUpdateDzengiConfig}
+            onRefreshDzengiStatus={() => fetchDzengiStatus()}
+            onFetchDzengiLeverage={handleFetchDzengiLeverage}
+            onManualDzengiOrder={handleManualDzengiOrder}
+            onCloseDzengiPosition={handleCloseDzengiPosition}
           />
         </div>
       </main>

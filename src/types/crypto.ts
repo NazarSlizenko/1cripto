@@ -32,6 +32,8 @@ export interface CryptoAssetInfo {
   category?: AssetCategory;
   sourceExchange?: AssetSourceExchange;
   dzengiSymbol?: string;
+  dzengiTradeSpot?: string;
+  dzengiTradeLeverage?: string;
   coinbaseProduct: string;
   krakenPair: string;
   seedPrice: number;
@@ -46,6 +48,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Bitcoin',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'BTC/USD',
+    dzengiTradeLeverage: 'BTC/USD_LEVERAGE',
     coinbaseProduct: 'BTC-USD',
     krakenPair: 'XBTUSD',
     seedPrice: 84200,
@@ -58,6 +62,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Ethereum',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'ETH/USD',
+    dzengiTradeLeverage: 'ETH/USD_LEVERAGE',
     coinbaseProduct: 'ETH-USD',
     krakenPair: 'ETHUSD',
     seedPrice: 2680,
@@ -70,6 +76,7 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Solana',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'SOL/USD',
     coinbaseProduct: 'SOL-USD',
     krakenPair: 'SOLUSD',
     seedPrice: 186,
@@ -82,6 +89,7 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'BNB',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'BNB/USD',
     coinbaseProduct: 'BNB-USD',
     krakenPair: 'BNBUSD',
     seedPrice: 615,
@@ -94,6 +102,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Ripple',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'XRP/USD',
+    dzengiTradeLeverage: 'XRP/USD_LEVERAGE',
     coinbaseProduct: 'XRP-USD',
     krakenPair: 'XRPUSD',
     seedPrice: 2.45,
@@ -106,6 +116,7 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Dogecoin',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'DOGE/USD',
     coinbaseProduct: 'DOGE-USD',
     krakenPair: 'XDGUSD',
     seedPrice: 0.265,
@@ -130,6 +141,7 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Avalanche',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'AVAX/USD',
     coinbaseProduct: 'AVAX-USD',
     krakenPair: 'AVAXUSD',
     seedPrice: 25.4,
@@ -166,6 +178,7 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Chainlink',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiTradeSpot: 'LINK/USD',
     coinbaseProduct: 'LINK-USD',
     krakenPair: 'LINKUSD',
     seedPrice: 9.17,
@@ -191,6 +204,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     category: 'commodity',
     sourceExchange: 'dzengi',
     dzengiSymbol: 'Gold',
+    dzengiTradeSpot: 'Gold',
+    dzengiTradeLeverage: 'Gold.',
     coinbaseProduct: '',
     krakenPair: '',
     seedPrice: 3560,
@@ -204,6 +219,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     category: 'commodity',
     sourceExchange: 'dzengi',
     dzengiSymbol: 'Silver',
+    dzengiTradeSpot: 'Silver',
+    dzengiTradeLeverage: 'Silver.',
     coinbaseProduct: '',
     krakenPair: '',
     seedPrice: 42.2,
@@ -217,6 +234,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     category: 'index',
     sourceExchange: 'dzengi',
     dzengiSymbol: 'US500',
+    dzengiTradeSpot: 'US500',
+    dzengiTradeLeverage: 'US500.',
     coinbaseProduct: '',
     krakenPair: '',
     seedPrice: 7340,
@@ -230,6 +249,8 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     category: 'index',
     sourceExchange: 'dzengi',
     dzengiSymbol: 'US100',
+    dzengiTradeSpot: 'US100',
+    dzengiTradeLeverage: 'US100.',
     coinbaseProduct: '',
     krakenPair: '',
     seedPrice: 27200,
@@ -499,4 +520,134 @@ export interface StrategyPairStats {
   worstTradePercent: number;
   trades: CompletedTradeRecord[];
 }
+
+export type DzengiMarketMode = 'LEVERAGE' | 'SPOT';
+
+export interface DzengiTradeRule {
+  id: string;
+  symbol: CryptoSymbol;
+  strategyId: StrategyId;
+  marketMode: DzengiMarketMode;
+  leverage: number;
+  maxUsdPercent: number;
+  enabled: boolean;
+  attachSlTp: boolean;
+  closeOnExitSignal: boolean;
+}
+
+export interface DzengiAutoTradeConfig {
+  enabled: boolean;
+  dryRun: boolean;
+  minConfluenceScore: 1 | 2 | 3;
+  maxConcurrentExposurePercent: number;
+  rules: DzengiTradeRule[];
+}
+
+export interface DzengiBalanceInfo {
+  asset: string;
+  free: number;
+  locked: number;
+  accountId?: string;
+}
+
+export interface DzengiAccountSummary {
+  usdFree: number;
+  usdLocked: number;
+  leverageUsdFree: number;
+  leverageAccountId?: string;
+  accountType?: string;
+  canTrade?: boolean;
+  balances: DzengiBalanceInfo[];
+  updatedAt: number;
+}
+
+export interface DzengiOpenPosition {
+  positionId: string;
+  symbol: string;
+  appSymbol?: CryptoSymbol;
+  side: 'LONG' | 'SHORT';
+  quantity: number;
+  openPrice: number;
+  currentPrice?: number;
+  leverage?: number;
+  marginUsd?: number;
+  unrealizedPnl?: number;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  accountId?: string;
+  openTimestamp?: number;
+}
+
+export interface DzengiTradeExecutionLog {
+  id: string;
+  timestamp: number;
+  symbol: CryptoSymbol;
+  dzengiSymbol: string;
+  strategyId: StrategyId;
+  signalType: string;
+  action: 'OPEN' | 'CLOSE';
+  side: 'BUY' | 'SELL' | 'CLOSE';
+  marketMode: DzengiMarketMode;
+  leverage: number;
+  maxUsdPercent: number;
+  marginUsd: number;
+  notionalUsd: number;
+  quantity: number;
+  price: number;
+  stopLoss?: number | null;
+  takeProfit?: number | null;
+  orderId?: string;
+  status: 'EXECUTED' | 'SIMULATED' | 'SKIPPED' | 'ERROR';
+  message: string;
+}
+
+export const DEFAULT_DZENGI_TRADE_CONFIG: DzengiAutoTradeConfig = {
+  enabled: false,
+  dryRun: true,
+  minConfluenceScore: 1,
+  maxConcurrentExposurePercent: 40,
+  rules: [
+    {
+      id: 'rule-btc-bj-lev10',
+      symbol: 'BTCUSDT',
+      strategyId: 'bj_bot',
+      marketMode: 'LEVERAGE',
+      leverage: 10,
+      maxUsdPercent: 10,
+      enabled: true,
+      attachSlTp: true,
+      closeOnExitSignal: true,
+    },
+  ],
+};
+
+export function getDzengiTradableAssets(): CryptoAssetInfo[] {
+  return CRYPTO_ASSETS.filter(
+    (a) => Boolean(a.dzengiTradeLeverage || a.dzengiTradeSpot)
+  );
+}
+
+export function resolveDzengiOrderSymbol(
+  symbol: CryptoSymbol,
+  marketMode: DzengiMarketMode
+): { dzengiSymbol: string; effectiveMode: DzengiMarketMode } | null {
+  const asset = getAssetInfo(symbol);
+  if (marketMode === 'LEVERAGE') {
+    if (asset.dzengiTradeLeverage) {
+      return { dzengiSymbol: asset.dzengiTradeLeverage, effectiveMode: 'LEVERAGE' };
+    }
+    if (asset.dzengiTradeSpot) {
+      return { dzengiSymbol: asset.dzengiTradeSpot, effectiveMode: 'SPOT' };
+    }
+    return null;
+  }
+  if (asset.dzengiTradeSpot) {
+    return { dzengiSymbol: asset.dzengiTradeSpot, effectiveMode: 'SPOT' };
+  }
+  if (asset.dzengiTradeLeverage) {
+    return { dzengiSymbol: asset.dzengiTradeLeverage, effectiveMode: 'LEVERAGE' };
+  }
+  return null;
+}
+
 
