@@ -10,6 +10,7 @@ import {
   CRYPTO_ASSETS,
   CryptoSymbol,
   formatCryptoPrice,
+  getAssetPairLabel,
   Indicators,
   KeaConfig,
   RsiBbStrategyConfig,
@@ -649,7 +650,7 @@ export function formatTelegramStrategyStatsReport(stats: StrategyPairStats): str
   return [
     `📊 <b>СТАТИСТИКА УСПЕШНОСТИ СДЕЛОК (30 МИН)</b>`,
     ``,
-    `🪙 <b>Валюта:</b> ${stats.baseAsset}/USDT (${stats.coinName})`,
+    `🪙 <b>Актив:</b> ${getAssetPairLabel(stats.symbol)} (${stats.coinName})`,
     `⚙️ <b>Стратегия:</b> ${stats.strategyTitle}`,
     `⏱ <b>Интервал:</b> ${stats.timeframe}`,
     ``,
@@ -683,7 +684,7 @@ export function formatTelegramBothStrategiesReport(
   })[0];
 
   const lines = [
-    `⚖️ <b>СРАВНЕНИЕ СТРАТЕГИЙ — ${rsiStats.baseAsset}/USDT (30 МИН)</b>`,
+    `⚖️ <b>СРАВНЕНИЕ СТРАТЕГИЙ — ${getAssetPairLabel(rsiStats.symbol)} (30 МИН)</b>`,
     ``,
     `1️⃣ <b>RSI + Полосы Боллинджера:</b>`,
     `• Win Rate: <b>${rsiStats.winRate.toFixed(1)}%</b> (${rsiStats.winningTrades}W / ${rsiStats.losingTrades}L из ${rsiStats.totalTrades})`,
@@ -723,14 +724,14 @@ export function formatTelegramAllCoinsSummary(
     const kLine = kea
       ? `\n   3️⃣ KEA-30m: <b>${kea.winRate.toFixed(0)}%</b> (${kea.winningTrades}/${kea.totalTrades}, ${kea.totalPnlPercent >= 0 ? '+' : ''}${kea.totalPnlPercent.toFixed(1)}%)`
       : '';
-    return `• <b>${rsi.baseAsset}/USDT</b>\n   1️⃣ RSI+BB: <b>${rsi.winRate.toFixed(0)}%</b> (${rsi.winningTrades}/${rsi.totalTrades}, ${rPnl})\n   2️⃣ Bj Bot: <b>${bj.winRate.toFixed(0)}%</b> (${bj.winningTrades}/${bj.totalTrades}, ${bPnl})${kLine}`;
+    return `• <b>${getAssetPairLabel(rsi.symbol)}</b>\n   1️⃣ RSI+BB: <b>${rsi.winRate.toFixed(0)}%</b> (${rsi.winningTrades}/${rsi.totalTrades}, ${rPnl})\n   2️⃣ Bj Bot: <b>${bj.winRate.toFixed(0)}%</b> (${bj.winningTrades}/${bj.totalTrades}, ${bPnl})${kLine}`;
   });
 
   return [
-    `📋 <b>СВОДКА УСПЕШНОСТИ ПО ВСЕМ ВАЛЮТАМ (30 МИН)</b>`,
+    `📋 <b>СВОДКА УСПЕШНОСТИ ПО ВСЕМ АКТИВАМ (30 МИН)</b>`,
     ``,
     ...lines,
     ``,
-    `👇 <i>Выберите конкретную валюту ниже для детального отчета:</i>`,
+    `👇 <i>Выберите конкретный актив ниже для детального отчета:</i>`,
   ].join('\n');
 }

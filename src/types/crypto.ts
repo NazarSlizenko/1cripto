@@ -11,12 +11,27 @@ export type CryptoSymbol =
   | 'XRPUSDT'
   | 'DOGEUSDT'
   | 'ADAUSDT'
-  | 'AVAXUSDT';
+  | 'AVAXUSDT'
+  | 'GRAMUSDT'
+  | 'SUIUSDT'
+  | 'LINKUSDT'
+  | 'NEARUSDT'
+  | 'GOLD'
+  | 'SILVER'
+  | 'US500'
+  | 'US100';
+
+export type AssetCategory = 'crypto' | 'commodity' | 'index';
+export type AssetSourceExchange = 'binance' | 'dzengi';
 
 export interface CryptoAssetInfo {
   symbol: CryptoSymbol;
   baseAsset: string;
+  quoteAsset?: string;
   name: string;
+  category?: AssetCategory;
+  sourceExchange?: AssetSourceExchange;
+  dzengiSymbol?: string;
   coinbaseProduct: string;
   krakenPair: string;
   seedPrice: number;
@@ -27,7 +42,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'BTCUSDT',
     baseAsset: 'BTC',
+    quoteAsset: 'USDT',
     name: 'Bitcoin',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'BTC-USD',
     krakenPair: 'XBTUSD',
     seedPrice: 84200,
@@ -36,7 +54,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'ETHUSDT',
     baseAsset: 'ETH',
+    quoteAsset: 'USDT',
     name: 'Ethereum',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'ETH-USD',
     krakenPair: 'ETHUSD',
     seedPrice: 2680,
@@ -45,7 +66,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'SOLUSDT',
     baseAsset: 'SOL',
+    quoteAsset: 'USDT',
     name: 'Solana',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'SOL-USD',
     krakenPair: 'SOLUSD',
     seedPrice: 186,
@@ -54,7 +78,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'BNBUSDT',
     baseAsset: 'BNB',
+    quoteAsset: 'USDT',
     name: 'BNB',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'BNB-USD',
     krakenPair: 'BNBUSD',
     seedPrice: 615,
@@ -63,7 +90,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'XRPUSDT',
     baseAsset: 'XRP',
+    quoteAsset: 'USDT',
     name: 'Ripple',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'XRP-USD',
     krakenPair: 'XRPUSD',
     seedPrice: 2.45,
@@ -72,7 +102,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'DOGEUSDT',
     baseAsset: 'DOGE',
+    quoteAsset: 'USDT',
     name: 'Dogecoin',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'DOGE-USD',
     krakenPair: 'XDGUSD',
     seedPrice: 0.265,
@@ -81,7 +114,10 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'ADAUSDT',
     baseAsset: 'ADA',
+    quoteAsset: 'USDT',
     name: 'Cardano',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'ADA-USD',
     krakenPair: 'ADAUSD',
     seedPrice: 0.785,
@@ -90,13 +126,130 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
   {
     symbol: 'AVAXUSDT',
     baseAsset: 'AVAX',
+    quoteAsset: 'USDT',
     name: 'Avalanche',
+    category: 'crypto',
+    sourceExchange: 'binance',
     coinbaseProduct: 'AVAX-USD',
     krakenPair: 'AVAXUSD',
     seedPrice: 25.4,
     decimals: 2,
   },
+  {
+    symbol: 'GRAMUSDT',
+    baseAsset: 'GRAM',
+    quoteAsset: 'USDT',
+    name: 'Gram',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 0.99,
+    decimals: 4,
+  },
+  {
+    symbol: 'SUIUSDT',
+    baseAsset: 'SUI',
+    quoteAsset: 'USDT',
+    name: 'Sui',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    coinbaseProduct: 'SUI-USD',
+    krakenPair: 'SUIUSD',
+    seedPrice: 0.68,
+    decimals: 4,
+  },
+  {
+    symbol: 'LINKUSDT',
+    baseAsset: 'LINK',
+    quoteAsset: 'USDT',
+    name: 'Chainlink',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    coinbaseProduct: 'LINK-USD',
+    krakenPair: 'LINKUSD',
+    seedPrice: 9.17,
+    decimals: 3,
+  },
+  {
+    symbol: 'NEARUSDT',
+    baseAsset: 'NEAR',
+    quoteAsset: 'USDT',
+    name: 'NEAR Protocol',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    coinbaseProduct: 'NEAR-USD',
+    krakenPair: 'NEARUSD',
+    seedPrice: 3.3,
+    decimals: 3,
+  },
+  {
+    symbol: 'GOLD',
+    baseAsset: 'GOLD',
+    quoteAsset: 'USD',
+    name: 'Gold',
+    category: 'commodity',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'Gold',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 3560,
+    decimals: 2,
+  },
+  {
+    symbol: 'SILVER',
+    baseAsset: 'SILVER',
+    quoteAsset: 'USD',
+    name: 'Silver',
+    category: 'commodity',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'Silver',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 42.2,
+    decimals: 3,
+  },
+  {
+    symbol: 'US500',
+    baseAsset: 'US500',
+    quoteAsset: 'USD',
+    name: 'S&P 500',
+    category: 'index',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'US500',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 7340,
+    decimals: 2,
+  },
+  {
+    symbol: 'US100',
+    baseAsset: 'US100',
+    quoteAsset: 'USD',
+    name: 'Nasdaq 100',
+    category: 'index',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'US100',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 27200,
+    decimals: 2,
+  },
 ];
+
+export function getAssetInfo(symbol: CryptoSymbol = 'BTCUSDT'): CryptoAssetInfo {
+  return CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
+}
+
+export function getAssetPairLabel(symbol: CryptoSymbol = 'BTCUSDT'): string {
+  const asset = getAssetInfo(symbol);
+  return `${asset.baseAsset}/${asset.quoteAsset || 'USDT'}`;
+}
+
+export function getAssetExchangeName(symbol: CryptoSymbol = 'BTCUSDT'): 'Binance' | 'Dzengi' {
+  const asset = getAssetInfo(symbol);
+  return asset.sourceExchange === 'dzengi' ? 'Dzengi' : 'Binance';
+}
 
 export function formatCryptoPrice(price: number, symbol: CryptoSymbol = 'BTCUSDT'): string {
   const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol);

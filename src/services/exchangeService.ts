@@ -182,6 +182,60 @@ async function fetchKrakenCandles(
   }));
 }
 
+const DZENGI_INTERVALS: Record<TimeframeId, { interval: string; stepMs: number; minLookbackDays: number }> = {
+  '1m': { interval: '1m', stepMs: 60 * 1000, minLookbackDays: 2 },
+  '5m': { interval: '5m', stepMs: 5 * 60 * 1000, minLookbackDays: 4 },
+  '15m': { interval: '15m', stepMs: 15 * 60 * 1000, minLookbackDays: 8 },
+  '30m': { interval: '30m', stepMs: 30 * 60 * 1000, minLookbackDays: 14 },
+  '1h': { interval: '1h', stepMs: 60 * 60 * 1000, minLookbackDays: 26 },
+  '4h': { interval: '4h', stepMs: 4 * 60 * 60 * 1000, minLookbackDays: 65 },
+  '1d': { interval: '1d', stepMs: 24 * 60 * 60 * 1000, minLookbackDays: 380 },
+};
+
+/**
+ * Fetch from Dzengi public REST API adapter (commodities & indices)
+ */
+async function fetchDzengiCandles(
+  symbol: CryptoSymbol,
+  timeframe: TimeframeId,
+  limit: number = 220
+): Promise<Candle[]> {
+  const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol);
+  const dzSym = asset?.dzengiSymbol || symbol;
+  const tfCfg = DZENGI_INTERVALS[timeframe] || DZENGI_INTERVALS['30m'];
+  const lookbackMs = Math.max(
+    limit * tfCfg.stepMs * 2.2,
+    tfCfg.minLookbackDays * 24 * 60 * 60 * 1000
+  );
+  const startTime = Date.now() - Math.round(lookbackMs);
+  const reqLimit = Math.min(1000, Math.max(500, limit));
+
+  const url = `https://api-adapter.dzengi.com/api/v1/klines?symbol=${encodeURIComponent(
+    dzSym
+  )}&interval=${tfCfg.interval}&limit=${reqLimit}&startTime=${startTime}`;
+
+  const res = await fetch(url, { headers: { Accept: 'application/json' } });
+  if (!res.ok) throw new Error(`Dzengi HTTP ${res.status}`);
+  const data = await res.json();
+  if (!Array.isArray(data) || data.length === 0) {
+    throw new Error('Dzengi empty payload');
+  }
+
+  const parsed: Candle[] = data
+    .map((item: any) => ({
+      timestamp: Number(item[0]),
+      open: parseFloat(item[1]),
+      high: parseFloat(item[2]),
+      low: parseFloat(item[3]),
+      close: parseFloat(item[4]),
+      volume: parseFloat(item[5]) || 0,
+    }))
+    .filter((c) => !isNaN(c.timestamp) && !isNaN(c.close) && c.close > 0);
+
+  parsed.sort((a, b) => a.timestamp - b.timestamp);
+  return parsed.slice(-limit);
+}
+
 /**
  * Master multi-exchange fetcher with automatic fallback cascades
  */
@@ -191,20 +245,78 @@ export async function fetchHistoricalCandles(
   limit: number = 180,
   symbol: CryptoSymbol = 'BTCUSDT'
 ): Promise<{ candles: Candle[]; actualSource: string }> {
+  const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol);
+
+  if (asset?.sourceExchange === 'dzengi') {
+    try {
+      const candles = await fetchDzengiCandles(symbol, timeframe, limit);
+      if (candles && candles.length > 20) {
+        return { candles, actualSource: 'DZENGI' };
+      }
+    } catch {
+      // retry once without startTime in case of narrow window
+      try {
+        const dzSym = asset.dzengiSymbol || symbol;
+        const interval = (DZENGI_INTERVALS[timeframe] || DZENGI_INTERVALS['30m']).interval;
+        const res = await fetch(
+          `https://api-adapter.dzengi.com/api/v1/klines?symbol=${encodeURIComponent(
+            dzSym
+          )}&interval=${interval}&limit=${Math.min(500, Math.max(220, limit))}`
+        );
+        if (res.ok) {
+          const data = await res.json();
+          if (Array.isArray(data) && data.length > 20) {
+            const parsed: Candle[] = data
+              .map((item: any) => ({
+                timestamp: Number(item[0]),
+                open: parseFloat(item[1]),
+                high: parseFloat(item[2]),
+                low: parseFloat(item[3]),
+                close: parseFloat(item[4]),
+                volume: parseFloat(item[5]) || 0,
+              }))
+              .filter((c) => !isNaN(c.timestamp) && !isNaN(c.close) && c.close > 0)
+              .sort((a, b) => a.timestamp - b.timestamp)
+              .slice(-limit);
+            if (parsed.length > 20) {
+              return { candles: parsed, actualSource: 'DZENGI' };
+            }
+          }
+        }
+      } catch {
+        // fallback below
+      }
+    }
+    const fallbackCandles = generateSyntheticSeedCandles(140, timeframe, symbol);
+    return { candles: fallbackCandles, actualSource: 'CALIBRATED_STREAM' };
+  }
+
   const attempts: Array<{ id: ExchangeId; fn: () => Promise<Candle[]> }> = [];
 
   if (exchange === 'binance') {
     attempts.push({ id: 'binance', fn: () => fetchBinanceCandles(symbol, timeframe, limit) });
-    attempts.push({ id: 'coinbase', fn: () => fetchCoinbaseCandles(symbol, timeframe) });
-    attempts.push({ id: 'kraken', fn: () => fetchKrakenCandles(symbol, timeframe, limit) });
+    if (asset?.coinbaseProduct) {
+      attempts.push({ id: 'coinbase', fn: () => fetchCoinbaseCandles(symbol, timeframe) });
+    }
+    if (asset?.krakenPair) {
+      attempts.push({ id: 'kraken', fn: () => fetchKrakenCandles(symbol, timeframe, limit) });
+    }
   } else if (exchange === 'coinbase') {
-    attempts.push({ id: 'coinbase', fn: () => fetchCoinbaseCandles(symbol, timeframe) });
+    if (asset?.coinbaseProduct) {
+      attempts.push({ id: 'coinbase', fn: () => fetchCoinbaseCandles(symbol, timeframe) });
+    }
     attempts.push({ id: 'binance', fn: () => fetchBinanceCandles(symbol, timeframe, limit) });
-    attempts.push({ id: 'kraken', fn: () => fetchKrakenCandles(symbol, timeframe, limit) });
+    if (asset?.krakenPair) {
+      attempts.push({ id: 'kraken', fn: () => fetchKrakenCandles(symbol, timeframe, limit) });
+    }
   } else {
-    attempts.push({ id: 'kraken', fn: () => fetchKrakenCandles(symbol, timeframe, limit) });
+    if (asset?.krakenPair) {
+      attempts.push({ id: 'kraken', fn: () => fetchKrakenCandles(symbol, timeframe, limit) });
+    }
     attempts.push({ id: 'binance', fn: () => fetchBinanceCandles(symbol, timeframe, limit) });
-    attempts.push({ id: 'coinbase', fn: () => fetchCoinbaseCandles(symbol, timeframe) });
+    if (asset?.coinbaseProduct) {
+      attempts.push({ id: 'coinbase', fn: () => fetchCoinbaseCandles(symbol, timeframe) });
+    }
   }
 
   for (const attempt of attempts) {
@@ -228,6 +340,23 @@ export async function fetchHistoricalCandles(
 export async function fetchLatestSpotPrice(symbol: CryptoSymbol = 'BTCUSDT'): Promise<number | null> {
   const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
 
+  if (asset.sourceExchange === 'dzengi') {
+    try {
+      const dzSym = asset.dzengiSymbol || symbol;
+      const res = await fetch(
+        `https://api-adapter.dzengi.com/api/v1/ticker/24hr?symbol=${encodeURIComponent(dzSym)}`
+      );
+      if (res.ok) {
+        const data = await res.json();
+        const p = parseFloat(data?.lastPrice);
+        if (!isNaN(p) && p > 0) return p;
+      }
+    } catch {
+      // ignore transient error
+    }
+    return null;
+  }
+
   try {
     const res = await fetch(`https://api.binance.com/api/v3/ticker/price?symbol=${symbol}`);
     if (res.ok) {
@@ -248,14 +377,16 @@ export async function fetchLatestSpotPrice(symbol: CryptoSymbol = 'BTCUSDT'): Pr
     // try Coinbase spot
   }
 
-  try {
-    const res = await fetch(`https://api.coinbase.com/v2/prices/${asset.coinbaseProduct}/spot`);
-    if (res.ok) {
-      const data = await res.json();
-      return parseFloat(data.data.amount);
+  if (asset.coinbaseProduct) {
+    try {
+      const res = await fetch(`https://api.coinbase.com/v2/prices/${asset.coinbaseProduct}/spot`);
+      if (res.ok) {
+        const data = await res.json();
+        return parseFloat(data.data.amount);
+      }
+    } catch {
+      //
     }
-  } catch {
-    //
   }
 
   return null;

@@ -12,6 +12,8 @@ import {
   CRYPTO_ASSETS,
   CryptoSymbol,
   formatCryptoPrice,
+  getAssetExchangeName,
+  getAssetPairLabel,
   Indicators,
   KeaBarPoint,
   KeaConfig,
@@ -553,7 +555,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
       {/* Верхняя панель: Выпадающее меню криптовалюты, Таймфреймы, мобильные Биржи и Индикаторы */}
       <div className="px-3 sm:px-4 py-2.5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-[#0E1219] rounded-t-xl relative z-30">
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0 max-w-full">
-          {/* Выпадающее меню выбора криптовалюты по клику */}
+          {/* Выпадающее меню выбора актива по клику */}
           <div className="relative">
             <button
               type="button"
@@ -563,13 +565,16 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
               }}
               className="px-3 py-1.5 rounded-lg bg-[#171C26] hover:bg-[#1E2532] border border-white/[0.1] text-white font-semibold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
-              <span>{activeAsset.baseAsset}/USDT</span>
+              <span>{getAssetPairLabel(activeAsset.symbol)}</span>
               <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
             </button>
 
             {isCryptoMenuOpen && (
-              <div className="absolute left-0 mt-1.5 w-56 bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-50 space-y-0.5">
-                {CRYPTO_ASSETS.map((asset) => (
+              <div className="absolute left-0 mt-1.5 w-64 max-h-[360px] overflow-y-auto bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-50 space-y-0.5">
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Криптовалюты · Binance
+                </div>
+                {CRYPTO_ASSETS.filter((a) => a.sourceExchange !== 'dzengi').map((asset) => (
                   <button
                     key={asset.symbol}
                     type="button"
@@ -577,17 +582,41 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                       onSymbolChange(asset.symbol);
                       setIsCryptoMenuOpen(false);
                     }}
-                    className={`w-full px-3 py-2 rounded-lg text-xs flex items-center justify-between transition-colors border ${
+                    className={`w-full px-3 py-1.5 rounded-lg text-xs flex items-center justify-between transition-colors border ${
                       symbol === asset.symbol
                         ? 'bg-[#222936] text-white font-semibold border-sky-400/30'
                         : 'hover:bg-white/[0.04] text-slate-300 font-medium border-transparent'
                     }`}
                   >
                     <div>
-                      <span className="font-semibold">{asset.baseAsset}/USDT</span>
+                      <span className="font-semibold">{getAssetPairLabel(asset.symbol)}</span>
                       <span className="text-[11px] text-slate-400 ml-1.5">
                         {asset.name}
                       </span>
+                    </div>
+                    {symbol === asset.symbol && <Check className="w-3.5 h-3.5 text-sky-400" />}
+                  </button>
+                ))}
+                <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-400/80 border-t border-white/[0.06] mt-1">
+                  Сырьё и Индексы · Dzengi
+                </div>
+                {CRYPTO_ASSETS.filter((a) => a.sourceExchange === 'dzengi').map((asset) => (
+                  <button
+                    key={asset.symbol}
+                    type="button"
+                    onClick={() => {
+                      onSymbolChange(asset.symbol);
+                      setIsCryptoMenuOpen(false);
+                    }}
+                    className={`w-full px-3 py-1.5 rounded-lg text-xs flex items-center justify-between transition-colors border ${
+                      symbol === asset.symbol
+                        ? 'bg-[#222936] text-white font-semibold border-sky-400/30'
+                        : 'hover:bg-white/[0.04] text-slate-300 font-medium border-transparent'
+                    }`}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold">{getAssetPairLabel(asset.symbol)}</span>
+                      <span className="text-[11px] text-slate-400">{asset.name}</span>
                     </div>
                     {symbol === asset.symbol && <Check className="w-3.5 h-3.5 text-sky-400" />}
                   </button>
@@ -614,9 +643,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             ))}
           </div>
 
-          {/* Биржа (фиксирована Binance на мобильных экранах) */}
+          {/* Биржа выбранного актива (мобильная) */}
           <span className="sm:hidden px-2.5 py-1 text-[11px] font-medium text-amber-300 bg-[#0B0E14] border border-white/[0.07] rounded-lg whitespace-nowrap shrink-0">
-            Binance
+            {getAssetExchangeName(activeAsset.symbol)}
           </span>
         </div>
 
@@ -1244,9 +1273,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                         </div>
                         <input
                           type="range"
-                          min={0.22}
+                          min={0.20}
                           max={0.55}
-                          step={0.02}
+                          step={0.01}
                           value={keaConfig.erImpulseThreshold}
                           onChange={(e) =>
                             onUpdateKeaConfig({
@@ -1465,7 +1494,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             {hoverIndex !== null && hoverIndex < visibleCandles.length && hoveredCandle && hoveredInd ? (
               <>
                 <span className="text-white font-semibold font-sans">
-                  {activeAsset.baseAsset}/USDT
+                  {getAssetPairLabel(symbol)}
                 </span>
                 <span className="text-slate-600">·</span>
                 <span className="text-slate-400">{formatTime(hoveredCandle.timestamp)}</span>
@@ -1588,7 +1617,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             ) : (
               <>
                 <span className="text-white font-semibold font-sans">
-                  {activeAsset.baseAsset}/USDT
+                  {getAssetPairLabel(symbol)}
                 </span>
                 <span className="text-slate-600">·</span>
                 <span className="text-slate-500 font-sans">

@@ -10,6 +10,8 @@ import {
   CryptoSymbol,
   ExchangeId,
   formatCryptoPrice,
+  getAssetExchangeName,
+  getAssetPairLabel,
   Indicators,
   KeaConfig,
   RsiBbStrategyConfig,
@@ -277,7 +279,13 @@ export function formatSignalTelegramMessage(
     day: '2-digit',
     month: '2-digit',
   });
-  const exLabel = exchange ? exchange.toUpperCase() : 'BINANCE';
+  const exLabel =
+    signal.symbol
+      ? getAssetExchangeName(signal.symbol).toUpperCase()
+      : exchange
+      ? exchange.toUpperCase()
+      : 'BINANCE';
+  const pairLabel = getAssetPairLabel(signal.symbol);
   const basePrice = signal.entryPrice || signal.price;
   const formatLevelPct = (lvl: number): string => {
     if (!basePrice || basePrice <= 0) return '';
@@ -291,7 +299,7 @@ export function formatSignalTelegramMessage(
     const dirLabel = isShort ? 'SHORT' : 'LONG';
     const bePrice = signal.entryPrice || signal.price;
     return [
-      `🛡 <b>БЕЗУБЫТОК (+50% до TP) — ${signal.baseAsset}/USDT ${dirLabel}</b>`,
+      `🛡 <b>БЕЗУБЫТОК (+50% до TP) — ${pairLabel} ${dirLabel}</b>`,
       '',
       `${signal.baseAsset} ${dirLabel} прошёл полпути к цели TP — <b>можно перенести Stop Loss в безубыток</b> (<code>$${formatCryptoPrice(bePrice, signal.symbol)}</code>).`,
       '',
@@ -330,15 +338,15 @@ export function formatSignalTelegramMessage(
         : null;
 
     const titleMap: Record<string, string> = {
-      'KEA LONG': `🟣 <b>KEA-30m · ${signal.baseAsset}/USDT — LONG</b>`,
-      'KEA SHORT': `🩷 <b>KEA-30m · ${signal.baseAsset}/USDT — SHORT</b>`,
-      'KEA EXIT': `🟡 <b>KEA-30m · ${signal.baseAsset}/USDT — EXIT (Закрытие)</b>`,
+      'KEA LONG': `🟣 <b>KEA-30m · ${pairLabel} — LONG</b>`,
+      'KEA SHORT': `🩷 <b>KEA-30m · ${pairLabel} — SHORT</b>`,
+      'KEA EXIT': `🟡 <b>KEA-30m · ${pairLabel} — EXIT (Закрытие)</b>`,
     };
-    const header = titleMap[signal.type] || `<b>KEA-30m ${signal.baseAsset}/USDT — ${signal.type}</b>`;
+    const header = titleMap[signal.type] || `<b>KEA-30m ${pairLabel} — ${signal.type}</b>`;
     const modeLabel =
       signal.keaMode === 'Z_REVERT'
         ? 'Возврат к 24h VWAP'
-        : 'Импульсный пробой Калмана';
+        : 'Импульс / Откат Калмана';
     const quantMetrics =
       signal.erValue !== undefined && signal.zScore !== undefined
         ? `📐 <b>Тренд ER:</b> ${signal.erValue.toFixed(2)} · <b>Откл. VWAP (Z):</b> ${
@@ -350,7 +358,7 @@ export function formatSignalTelegramMessage(
       header,
       scoreLine,
       '',
-      `📌 <b>Пара:</b> ${signal.baseAsset}/USDT · ${signal.timeframe} (${exLabel})`,
+      `📌 <b>Актив:</b> ${pairLabel} · ${signal.timeframe} (${exLabel})`,
       `🧠 <b>Режим:</b> ${modeLabel}`,
       isExit
         ? `💰 <b>Цена выхода:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`
@@ -390,12 +398,12 @@ export function formatSignalTelegramMessage(
         : null;
 
     const titleMap: Record<string, string> = {
-      LONG: `🔵 <b>BJ BOT · ${signal.baseAsset}/USDT — LONG</b>`,
-      SHORT: `🟠 <b>BJ BOT · ${signal.baseAsset}/USDT — SHORT</b>`,
-      'L EXIT': `🟣 <b>BJ BOT · ${signal.baseAsset}/USDT — L EXIT (Закрытие LONG)</b>`,
-      'S EXIT': `🟡 <b>BJ BOT · ${signal.baseAsset}/USDT — S EXIT (Закрытие SHORT)</b>`,
+      LONG: `🔵 <b>BJ BOT · ${pairLabel} — LONG</b>`,
+      SHORT: `🟠 <b>BJ BOT · ${pairLabel} — SHORT</b>`,
+      'L EXIT': `🟣 <b>BJ BOT · ${pairLabel} — L EXIT (Закрытие LONG)</b>`,
+      'S EXIT': `🟡 <b>BJ BOT · ${pairLabel} — S EXIT (Закрытие SHORT)</b>`,
     };
-    const header = titleMap[signal.type] || `<b>BJ BOT ${signal.baseAsset}/USDT — ${signal.type}</b>`;
+    const header = titleMap[signal.type] || `<b>BJ BOT ${pairLabel} — ${signal.type}</b>`;
 
     const maInfo = bjConfig
       ? `${bjConfig.maType1}(${bjConfig.maLength1}) × ${bjConfig.maType2}(${bjConfig.maLength2})`
@@ -405,7 +413,7 @@ export function formatSignalTelegramMessage(
       header,
       scoreLine,
       '',
-      `📌 <b>Пара:</b> ${signal.baseAsset}/USDT · ${signal.timeframe} (${exLabel})`,
+      `📌 <b>Актив:</b> ${pairLabel} · ${signal.timeframe} (${exLabel})`,
       isExit
         ? `💰 <b>Цена выхода:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`
         : `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
@@ -435,14 +443,14 @@ export function formatSignalTelegramMessage(
 
   const isLong = signal.type === 'OVERSOLD_BUY';
   const header = isLong
-    ? `🟢 <b>RSI + BB · ${signal.baseAsset}/USDT — BUY (Отскок)</b>`
-    : `🔴 <b>RSI + BB · ${signal.baseAsset}/USDT — SELL (Разворот)</b>`;
+    ? `🟢 <b>RSI + BB · ${pairLabel} — BUY (Отскок)</b>`
+    : `🔴 <b>RSI + BB · ${pairLabel} — SELL (Разворот)</b>`;
 
   return [
     header,
     scoreLine,
     '',
-    `📌 <b>Пара:</b> ${signal.baseAsset}/USDT · ${signal.timeframe} (${exLabel})`,
+    `📌 <b>Актив:</b> ${pairLabel} · ${signal.timeframe} (${exLabel})`,
     `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
     signal.targetPrice
       ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}${formatLevelPct(signal.targetPrice)}`
@@ -480,15 +488,19 @@ export const DEFAULT_TG_REPLY_KEYBOARD = {
 export function buildStatsCoinsInlineKeyboard() {
   const rows: { text: string; callback_data: string }[][] = [];
   for (let i = 0; i < CRYPTO_ASSETS.length; i += 2) {
-    const pair = CRYPTO_ASSETS.slice(i, i + 2).map((a) => ({
-      text: `🪙 ${a.baseAsset}/USDT`,
-      callback_data: `stat_coin:${a.symbol}`,
-    }));
+    const pair = CRYPTO_ASSETS.slice(i, i + 2).map((a) => {
+      const icon =
+        a.category === 'commodity' ? '🥇' : a.category === 'index' ? '📈' : '🪙';
+      return {
+        text: `${icon} ${getAssetPairLabel(a.symbol)}`,
+        callback_data: `stat_coin:${a.symbol}`,
+      };
+    });
     rows.push(pair);
   }
   rows.push([
     {
-      text: '📋 Сводка по всем валютам (30м)',
+      text: '📋 Сводка по всем активам (30м)',
       callback_data: 'stat_all:summary',
     },
   ]);
@@ -916,7 +928,7 @@ async function buildTopPairsMessageAndKeyboard(
               ? 'Bj Bot'
               : 'KEA-30m';
           const pnlSign = st.totalPnlPercent >= 0 ? '+' : '';
-          return `${medal} <b>${st.baseAsset}/USDT · ${stratShort}</b>\n   Win Rate: <b>${st.winRate.toFixed(
+          return `${medal} <b>${getAssetPairLabel(st.symbol)} · ${stratShort}</b>\n   Win Rate: <b>${st.winRate.toFixed(
             1
           )}%</b> (${st.winningTrades}W/${st.losingTrades}L) · PnL: <b>${pnlSign}${st.totalPnlPercent.toFixed(
             2
@@ -949,7 +961,7 @@ async function buildTopPairsMessageAndKeyboard(
   }
   inlineRows.push([
     { text: '🔄 Обновить рейтинг', callback_data: 'tg_top:list' },
-    { text: '🪙 Все валюты', callback_data: 'stat_menu:coins' },
+    { text: '🪙 Все активы', callback_data: 'stat_menu:coins' },
   ]);
 
   return { html, keyboard: { inline_keyboard: inlineRows } };
@@ -972,7 +984,7 @@ async function buildMarketOverviewMessageAndKeyboard(
       row.trend4h.trend === 'BULLISH' ? '🟢' : row.trend4h.trend === 'BEARISH' ? '🔴' : '⚪';
     const distSign = row.trend4h.distancePercent >= 0 ? '+' : '';
     const flatLabel = row.bbWidth30m < minBb ? '💤 Флэт' : `BBW ${row.bbWidth30m.toFixed(1)}%`;
-    return `${tIcon} <b>${row.baseAsset}/USDT</b> · $${formatCryptoPrice(
+    return `${tIcon} <b>${getAssetPairLabel(row.symbol)}</b> · $${formatCryptoPrice(
       row.price,
       row.symbol
     )}\n   4h EMA200: <b>${distSign}${row.trend4h.distancePercent.toFixed(
@@ -1052,7 +1064,7 @@ export async function processTelegramBotUpdate(
       const sym = data.replace('stat_coin:', '') as CryptoSymbol;
       const asset = CRYPTO_ASSETS.find((a) => a.symbol === sym) || CRYPTO_ASSETS[0];
       const text = [
-        `🪙 <b>Выбрана валюта: ${asset.baseAsset}/USDT (${asset.name})</b>`,
+        `🪙 <b>Выбран актив: ${getAssetPairLabel(asset.symbol)} (${asset.name})</b>`,
         `⏱ <b>Интервал расчета:</b> 30 мин`,
         '',
         'Выберите стратегию для просмотра статистики:',

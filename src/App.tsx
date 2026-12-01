@@ -19,6 +19,8 @@ import {
   CryptoSymbol,
   ExchangeId,
   formatCryptoPrice,
+  getAssetExchangeName,
+  getAssetPairLabel,
   Indicators,
   KeaBarPoint,
   KeaConfig,
@@ -61,7 +63,7 @@ const TREND_4H_INTERVAL_MS = 45 * 60 * 1000;
 const STORAGE_KEY_TG = 'quantbtc_telegram_config_v1';
 const STORAGE_KEY_STRATEGY = 'quantbtc_rsibb_strategy_v2';
 const STORAGE_KEY_BJBOT = 'quantbtc_bjbot_config_v1';
-const STORAGE_KEY_KEA = 'quantbtc_kea_config_v2';
+const STORAGE_KEY_KEA = 'quantbtc_kea_config_v3';
 
 const DEFAULT_STRATEGY_CONFIG: RsiBbStrategyConfig = {
   enabled: true,
@@ -929,7 +931,7 @@ export default function App() {
               setSentSignalIds((prev) => [...prev, latestRsiSig.id]);
               setTelegramFeedback({
                 type: 'success',
-                message: `Алерт ${asset.baseAsset}/USDT (RSI+BB · ${latestRsiSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
+                message: `Алерт ${getAssetPairLabel(asset.symbol)} (RSI+BB · ${latestRsiSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
               });
             } else {
               sentSignalIdsRef.current.delete(latestRsiSig.id);
@@ -965,7 +967,7 @@ export default function App() {
               setSentSignalIds((prev) => [...prev, latestBjSig.id]);
               setTelegramFeedback({
                 type: 'success',
-                message: `Алерт ${asset.baseAsset}/USDT (Bj Bot · ${latestBjSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
+                message: `Алерт ${getAssetPairLabel(asset.symbol)} (Bj Bot · ${latestBjSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
               });
             } else {
               sentSignalIdsRef.current.delete(latestBjSig.id);
@@ -1045,7 +1047,7 @@ export default function App() {
               setSentSignalIds((prev) => [...prev, latestKeaSig.id]);
               setTelegramFeedback({
                 type: 'success',
-                message: `Алерт ${asset.baseAsset}/USDT (KEA-30m · ${latestKeaSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
+                message: `Алерт ${getAssetPairLabel(asset.symbol)} (KEA-30m · ${latestKeaSig.confluenceScore ?? 1}/3) отправлен в Telegram`,
               });
             } else {
               sentSignalIdsRef.current.delete(latestKeaSig.id);
@@ -1080,11 +1082,13 @@ export default function App() {
       spotTicker.price || latestCandle?.close || 0,
       symbol
     );
+    const pairLabel = getAssetPairLabel(symbol);
+    const exchangeName = getAssetExchangeName(symbol).toUpperCase();
     const testMessage = [
       '✅ <b>QuantCrypto: Тестовое соединение успешно!</b>',
       '',
-      `• <b>Пара:</b> ${assetInfo.baseAsset}/USDT ($${priceStr})`,
-      `• <b>Таймфрейм:</b> ${timeframe} (${exchange.toUpperCase()})`,
+      `• <b>Инструмент:</b> ${pairLabel} ($${priceStr})`,
+      `• <b>Таймфрейм:</b> ${timeframe} (${exchangeName})`,
       `• <b>Стратегия 1:</b> RSI (${strategyConfig.rsiPeriod}) + BB (${strategyConfig.bbPeriod}, ${strategyConfig.bbStdDev}σ)`,
       `• <b>Стратегия 2:</b> Bj Bot (${bjConfig.maType1} ${bjConfig.maLength1} × ${bjConfig.maType2} ${bjConfig.maLength2}, R:R ${bjConfig.rnr})`,
       `• <b>Стратегия 3:</b> KEA-30m (Kalman + ER ≥${keaConfig.erImpulseThreshold.toFixed(2)} + VWAP Z ±${keaConfig.zScoreEntry.toFixed(1)})`,
@@ -1111,15 +1115,16 @@ export default function App() {
     setIsSendingTelegram(true);
     setTelegramFeedback(null);
 
-    const assetInfo = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
+    const pairLabel = getAssetPairLabel(symbol);
+    const exchangeName = getAssetExchangeName(symbol).toUpperCase();
     const summaryMsg = [
-      `📊 <b>Сводка ${assetInfo.baseAsset}/USDT</b>`,
+      `📊 <b>Сводка ${pairLabel}</b>`,
       '',
       `💰 <b>Цена:</b> $${formatCryptoPrice(spotTicker.price || latestCandle.close, symbol)}`,
-      `⏱ <b>Таймфрейм:</b> ${timeframe} (${exchange.toUpperCase()})`,
+      `⏱ <b>Таймфрейм:</b> ${timeframe} (${exchangeName})`,
       `📈 <b>RSI (${strategyConfig.rsiPeriod}):</b> ${latestInd.rsi.toFixed(2)}`,
       `📉 <b>Боллинджер %B:</b> ${(latestInd.bbPercentB * 100).toFixed(1)}%`,
-      `🔔 <b>Последние сигналы (все монеты):</b> ${allSignals.length}`,
+      `🔔 <b>Последние сигналы (все активы):</b> ${allSignals.length}`,
     ].join('\n');
 
     const res = await sendTelegramAlert(telegramConfig, summaryMsg);
@@ -1189,7 +1194,7 @@ export default function App() {
     if (res.ok) {
       setTelegramFeedback({
         type: 'success',
-        message: `Статистика ${pairStats.rsi_bb.baseAsset}/USDT (30м) с кнопками отправлена в Telegram!`,
+        message: `Статистика ${getAssetPairLabel(targetSymbol)} (30м) с кнопками отправлена в Telegram!`,
       });
     } else {
       setTelegramFeedback({
@@ -1209,7 +1214,7 @@ export default function App() {
               QuantCrypto
             </div>
             <span className="px-2 py-0.5 rounded bg-[#141820] border border-white/[0.08] text-[11px] font-medium text-amber-400 whitespace-nowrap">
-              Binance Spot
+              Binance · Dzengi
             </span>
           </div>
 
@@ -1244,57 +1249,94 @@ export default function App() {
         </div>
       </header>
 
-      {/* Лента быстрого переключения 8 криптовалют */}
+      {/* Вращающаяся лента быстрого переключения всех активов (Binance + Dzengi) */}
       <div className="border-b border-white/[0.06] bg-[#0D1017]">
-        <div className="max-w-[1680px] mx-auto px-3 sm:px-6 py-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {CRYPTO_ASSETS.map((asset) => {
-            const cList = candlesBySymbol[asset.symbol];
-            const lastBar = cList && cList.length > 0 ? cList[cList.length - 1] : null;
-            const prevBar =
-              cList && cList.length > 1
-                ? cList[Math.max(0, cList.length - 25)] || cList[0]
-                : null;
-            const displayPrice =
-              asset.symbol === symbol && spotTicker.price > 0
-                ? spotTicker.price
-                : lastBar?.close || asset.seedPrice;
-            const pct =
-              asset.symbol === symbol && spotTicker.price > 0
-                ? spotTicker.changePercent24h
-                : lastBar && prevBar && prevBar.close > 0
-                ? ((lastBar.close - prevBar.close) / prevBar.close) * 100
-                : 0;
-            const isSelected = asset.symbol === symbol;
-            const isUp = pct >= 0;
-
-            return (
-              <button
-                key={asset.symbol}
-                type="button"
-                onClick={() => setSymbol(asset.symbol)}
-                className={`px-3 py-1.5 rounded-lg flex items-center gap-2 text-xs transition-colors whitespace-nowrap shrink-0 border ${
-                  isSelected
-                    ? 'bg-[#171C26] border-sky-400/50 text-white'
-                    : 'bg-transparent border-transparent hover:bg-white/[0.04] text-slate-400 hover:text-slate-200'
-                }`}
+        <div className="max-w-[1680px] mx-auto px-2 sm:px-4 py-1.5 overflow-hidden asset-ticker-viewport">
+          <div className="asset-ticker-track flex w-max items-center">
+            {[0, 1].map((loopCopy) => (
+              <div
+                key={loopCopy}
+                aria-hidden={loopCopy === 1 ? true : undefined}
+                className="flex items-center gap-1.5 pr-1.5 shrink-0"
               >
-                <span className={`font-semibold ${isSelected ? 'text-white' : 'text-slate-300'}`}>
-                  {asset.baseAsset}
-                </span>
-                <span className="font-mono tabular-nums text-[11px] text-slate-300">
-                  ${formatCryptoPrice(displayPrice, asset.symbol)}
-                </span>
-                <span
-                  className={`font-mono tabular-nums text-[11px] font-medium ${
-                    isUp ? 'text-emerald-400' : 'text-rose-400'
-                  }`}
-                >
-                  {isUp ? '+' : ''}
-                  {pct.toFixed(1)}%
-                </span>
-              </button>
-            );
-          })}
+                <div className="flex items-center gap-1.5 pr-1 shrink-0">
+                  <span className="h-3.5 w-px bg-white/[0.12]" />
+                  <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-400/80">
+                    Binance
+                  </span>
+                </div>
+                {CRYPTO_ASSETS.map((asset, idx) => {
+                  const prevAsset = idx > 0 ? CRYPTO_ASSETS[idx - 1] : null;
+                  const showDzengiDivider =
+                    asset.sourceExchange === 'dzengi' && prevAsset?.sourceExchange !== 'dzengi';
+                  const cList = candlesBySymbol[asset.symbol];
+                  const lastBar = cList && cList.length > 0 ? cList[cList.length - 1] : null;
+                  const prevBar =
+                    cList && cList.length > 1
+                      ? cList[Math.max(0, cList.length - 25)] || cList[0]
+                      : null;
+                  const displayPrice =
+                    asset.symbol === symbol && spotTicker.price > 0
+                      ? spotTicker.price
+                      : lastBar?.close || asset.seedPrice;
+                  const pct =
+                    asset.symbol === symbol && spotTicker.price > 0
+                      ? spotTicker.changePercent24h
+                      : lastBar && prevBar && prevBar.close > 0
+                      ? ((lastBar.close - prevBar.close) / prevBar.close) * 100
+                      : 0;
+                  const isSelected = asset.symbol === symbol;
+                  const isUp = pct >= 0;
+
+                  return (
+                    <React.Fragment key={`${loopCopy}-${asset.symbol}`}>
+                      {showDzengiDivider && (
+                        <div className="flex items-center gap-1.5 pl-1.5 pr-1 shrink-0">
+                          <span className="h-3.5 w-px bg-white/[0.12]" />
+                          <span className="text-[10px] font-semibold uppercase tracking-wider text-amber-400/80">
+                            Dzengi
+                          </span>
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        tabIndex={loopCopy === 1 ? -1 : undefined}
+                        onClick={() => setSymbol(asset.symbol)}
+                        className={`px-3 py-1.5 rounded-lg flex items-center gap-2 text-xs transition-colors whitespace-nowrap shrink-0 border ${
+                          isSelected
+                            ? 'bg-[#171C26] border-sky-400/50 text-white'
+                            : 'bg-transparent border-transparent hover:bg-white/[0.04] text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <span
+                          className={`font-semibold ${
+                            isSelected
+                              ? 'text-white'
+                              : asset.sourceExchange === 'dzengi'
+                              ? 'text-amber-200'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          {asset.baseAsset}
+                        </span>
+                        <span className="font-mono tabular-nums text-[11px] text-slate-300">
+                          ${formatCryptoPrice(displayPrice, asset.symbol)}
+                        </span>
+                        <span
+                          className={`font-mono tabular-nums text-[11px] font-medium ${
+                            isUp ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {isUp ? '+' : ''}
+                          {pct.toFixed(1)}%
+                        </span>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
         </div>
       </div>
 

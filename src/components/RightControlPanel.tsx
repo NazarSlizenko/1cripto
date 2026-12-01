@@ -10,6 +10,8 @@ import {
   CRYPTO_ASSETS,
   CryptoSymbol,
   formatCryptoPrice,
+  getAssetExchangeName,
+  getAssetPairLabel,
   Indicators,
   KeaConfig,
   RsiBbStrategyConfig,
@@ -183,14 +185,18 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               className="text-xs font-medium text-slate-400 hover:text-white flex items-center gap-1.5 transition-colors"
             >
               <span className="truncate">
-                {assetInfo.name} · {assetInfo.baseAsset}/USDT ({timeframe})
+                {assetInfo.name} · {getAssetPairLabel(assetInfo.symbol)} ({timeframe}) ·{' '}
+                <span className="text-amber-300/90">{getAssetExchangeName(assetInfo.symbol)}</span>
               </span>
               <ChevronDown className="w-3.5 h-3.5 shrink-0 text-slate-500" />
             </button>
 
             {isCoinDropdownOpen && (
-              <div className="absolute left-0 top-full mt-1.5 w-56 max-w-[calc(100vw-3rem)] bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-50 space-y-0.5">
-                {CRYPTO_ASSETS.map((a) => (
+              <div className="absolute left-0 top-full mt-1.5 w-64 max-w-[calc(100vw-3rem)] max-h-[360px] overflow-y-auto bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-50 space-y-0.5">
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+                  Криптовалюты · Binance
+                </div>
+                {CRYPTO_ASSETS.filter((a) => a.sourceExchange !== 'dzengi').map((a) => (
                   <button
                     key={a.symbol}
                     type="button"
@@ -205,7 +211,30 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     }`}
                   >
                     <span>
-                      {a.baseAsset}/USDT · {a.name}
+                      {getAssetPairLabel(a.symbol)} · {a.name}
+                    </span>
+                    {symbol === a.symbol && <Check className="w-3.5 h-3.5 text-sky-400" />}
+                  </button>
+                ))}
+                <div className="px-2.5 pt-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-amber-400/80 border-t border-white/[0.06] mt-1">
+                  Сырьё и Индексы · Dzengi
+                </div>
+                {CRYPTO_ASSETS.filter((a) => a.sourceExchange === 'dzengi').map((a) => (
+                  <button
+                    key={a.symbol}
+                    type="button"
+                    onClick={() => {
+                      onSelectSymbol(a.symbol);
+                      setIsCoinDropdownOpen(false);
+                    }}
+                    className={`w-full px-3 py-1.5 rounded-lg text-xs flex items-center justify-between transition-colors border ${
+                      symbol === a.symbol
+                        ? 'bg-[#222936] text-white font-semibold border-sky-400/30'
+                        : 'hover:bg-white/[0.04] text-slate-300 font-medium border-transparent'
+                    }`}
+                  >
+                    <span>
+                      {getAssetPairLabel(a.symbol)} · {a.name}
                     </span>
                     {symbol === a.symbol && <Check className="w-3.5 h-3.5 text-sky-400" />}
                   </button>
@@ -250,7 +279,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
           <div>
             <div className="text-[11px] text-slate-400 font-sans">Объем 24ч</div>
             <div className="text-slate-100 font-semibold mt-0.5 truncate">
-              {(volume24h / 1000).toFixed(1)}K {assetInfo.baseAsset}
+              {volume24h >= 1000
+                ? `${(volume24h / 1000).toFixed(1)}K`
+                : volume24h.toFixed(0)}{' '}
+              {assetInfo.baseAsset}
             </div>
           </div>
         </div>
@@ -718,12 +750,12 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
         {/* ВКЛАДКА 2: СТАТИСТИКА 30М */}
         {activeTab === 'stats30m' && (
           <div className="flex flex-col space-y-3.5">
-            {/* 1. Выбор криптовалюты */}
+            {/* 1. Выбор актива */}
             <div>
               <div className="flex items-center justify-between text-[11px] font-medium text-slate-400 mb-1.5">
-                <span>1. Валюта (30м)</span>
+                <span>1. Актив (30м)</span>
                 <span className="font-mono text-slate-200 font-semibold">
-                  {assetInfo.baseAsset}/USDT
+                  {getAssetPairLabel(assetInfo.symbol)} · {getAssetExchangeName(assetInfo.symbol)}
                 </span>
               </div>
               <div className="grid grid-cols-4 gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg">
@@ -732,9 +764,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     key={a.symbol}
                     type="button"
                     onClick={() => onSelectSymbol(a.symbol)}
-                    className={`py-1.5 px-2 rounded-md text-xs font-mono font-medium transition-colors whitespace-nowrap ${
+                    className={`py-1.5 px-1.5 rounded-md text-[11px] font-mono font-medium transition-colors whitespace-nowrap truncate ${
                       symbol === a.symbol
                         ? 'bg-[#222936] text-white font-semibold'
+                        : a.sourceExchange === 'dzengi'
+                        ? 'text-amber-300/85 hover:text-amber-200 hover:bg-white/[0.04]'
                         : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
                     }`}
                   >
@@ -803,7 +837,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                 <div className="flex items-baseline justify-between gap-2">
                   <div className="min-w-0">
                     <div className="text-xs font-semibold text-white truncate">
-                      {currentSingleStats.baseAsset}/USDT · {currentSingleStats.strategyTitle}
+                      {getAssetPairLabel(currentSingleStats.symbol)} · {currentSingleStats.strategyTitle}
                     </div>
                     <div className="text-[11px] text-slate-400 mt-0.5">
                       Таймфрейм 30м · Сделок: {currentSingleStats.totalTrades}
@@ -921,7 +955,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Все валюты (30м)
+                Все активы (30м)
               </button>
               <button
                 type="button"
@@ -939,12 +973,12 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
             {statsSubView === 'all_coins' ? (
               <div className="rounded-xl border border-white/[0.07] bg-[#0B0E14] overflow-hidden">
                 <div className="grid grid-cols-4 gap-2 px-3 py-2 border-b border-white/[0.06] text-[10px] font-medium text-slate-400 uppercase tracking-wider">
-                  <span>Пара</span>
+                  <span>Актив</span>
                   <span>RSI+BB</span>
                   <span>Bj Bot</span>
                   <span className="text-fuchsia-400">KEA-30m</span>
                 </div>
-                <div className="divide-y divide-white/[0.05] max-h-[240px] overflow-y-auto text-xs font-mono tabular-nums">
+                <div className="divide-y divide-white/[0.05] max-h-[280px] overflow-y-auto text-xs font-mono tabular-nums">
                   {CRYPTO_ASSETS.map((a) => {
                     const row = stats30mBySymbol[a.symbol];
                     if (!row) return null;
@@ -962,9 +996,16 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                           isSelected ? 'bg-[#171C26]' : 'hover:bg-white/[0.03]'
                         }`}
                       >
-                        <span className="font-semibold text-white">
-                          {a.baseAsset}
-                        </span>
+                        <div className="min-w-0">
+                          <div className="font-semibold text-white truncate">
+                            {a.baseAsset}
+                          </div>
+                          {a.sourceExchange === 'dzengi' && (
+                            <div className="text-[9px] font-sans text-amber-300/80">
+                              Dzengi
+                            </div>
+                          )}
+                        </div>
                         <div>
                           <div className="text-slate-200 font-medium">{r.winRate.toFixed(0)}%</div>
                           <div
@@ -1015,7 +1056,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               <div className="divide-y divide-white/[0.05] rounded-xl border border-white/[0.07] bg-[#0B0E14] max-h-[260px] overflow-y-auto text-xs font-mono tabular-nums">
                 {(currentSingleStats?.trades || []).length === 0 ? (
                   <div className="py-8 px-4 text-center font-sans text-xs text-slate-500">
-                    Для {assetInfo.baseAsset}/USDT по выбранной стратегии завершенных сделок пока нет.
+                    Для {getAssetPairLabel(assetInfo.symbol)} по выбранной стратегии завершенных сделок пока нет.
                   </div>
                 ) : (
                   (currentSingleStats?.trades || []).slice(0, 20).map((t) => (
@@ -1198,14 +1239,14 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
                 <div className="flex items-center justify-between gap-3">
                   <span className="text-xs font-medium text-slate-200">
-                    Авто-уведомления по всем 8 монетам
+                    Авто-уведомления по всем {CRYPTO_ASSETS.length} активам
                   </span>
                   <ToggleSwitch
                     checked={telegramConfig.autoNotify}
                     onChange={(autoNotify) =>
                       onUpdateTelegram({ ...telegramConfig, autoNotify })
                     }
-                    ariaLabel="Включить авто-уведомления по всем криптовалютам"
+                    ariaLabel="Включить авто-уведомления по всем активам"
                   />
                 </div>
 
@@ -1369,7 +1410,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                       <div className="min-w-0 space-y-1">
                         <div className="flex items-center gap-1.5 flex-wrap">
                           <span className="font-semibold text-white">
-                            {sig.baseAsset}/USDT
+                            {getAssetPairLabel(sig.symbol)}
                           </span>
                           <span className="text-[10px] font-sans font-medium text-slate-400">
                             {sig.strategyName}

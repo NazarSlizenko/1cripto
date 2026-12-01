@@ -235,12 +235,17 @@ async function runSentSignalsCleanupIfNeeded(): Promise<void> {
 
 function normalizeMigratedKeaConfig(raw?: Partial<KeaConfig> | null): KeaConfig {
   if (!raw) return { ...DEFAULT_KEA_CONFIG };
-  // Если в БД остались старые дефолтные параметры v1 (до апгрейда KEA-30m v2), обновляем их на v2
+  // Если в БД остались старые дефолтные параметры v1 или v2 (до апгрейда KEA-30m v3), обновляем их на v3
   const isLegacyV1Default =
     raw.erImpulseThreshold === 0.32 &&
     raw.zScoreEntry === 2.1 &&
     raw.atrStopMult === 1.35;
-  if (isLegacyV1Default) {
+  const isLegacyV2Default =
+    raw.erImpulseThreshold === 0.27 &&
+    raw.zScoreEntry === 1.9 &&
+    raw.atrStopMult === 1.55 &&
+    raw.trailAfterR === 1.15;
+  if (isLegacyV1Default || isLegacyV2Default) {
     return {
       ...DEFAULT_KEA_CONFIG,
       enabled: raw.enabled ?? true,

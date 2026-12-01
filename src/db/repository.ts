@@ -200,7 +200,7 @@ export async function saveCompletedTrades30m(
   records: CompletedTradeRecord[]
 ): Promise<void> {
   const validRecords = records.filter(
-    (t) => !(t.strategyId === 'kea_alpha' && !t.id.startsWith('kea2-'))
+    (t) => !(t.strategyId === 'kea_alpha' && !t.id.startsWith('kea3-'))
   );
   if (!isDatabaseConfigured() || validRecords.length === 0) return;
   try {
@@ -255,7 +255,7 @@ export async function getAll30mStatsFromDb(): Promise<
 
     const grouped: Record<string, (typeof trades.$inferSelect)[]> = {};
     for (const r of rows) {
-      if (r.strategyId === 'kea_alpha' && !r.tradeKey.startsWith('kea2-')) {
+      if (r.strategyId === 'kea_alpha' && !r.tradeKey.startsWith('kea3-')) {
         continue;
       }
       const key = `${r.symbol}:${r.strategyId}`;
@@ -331,7 +331,7 @@ export async function getPairStats30mFromDb(
             eq(trades.symbol, symbol),
             eq(trades.strategyId, 'kea_alpha'),
             eq(trades.timeframe, '30m'),
-            like(trades.tradeKey, 'kea2-%')
+            like(trades.tradeKey, 'kea3-%')
           )
         )
         .orderBy(desc(trades.exitTimestamp))
