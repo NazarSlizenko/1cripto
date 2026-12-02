@@ -63,7 +63,7 @@ import {
 } from './services/telegramService';
 import { InteractiveChart } from './components/InteractiveChart';
 import { RightControlPanel } from './components/RightControlPanel';
-import { LogIn, LogOut } from 'lucide-react';
+import { LogIn, LogOut, RefreshCw, Wallet } from 'lucide-react';
 
 const SYNC_INTERVAL_MS = 10000;
 const TREND_4H_INTERVAL_MS = 45 * 60 * 1000;
@@ -1406,7 +1406,59 @@ export default function App() {
             </span>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
+            {authUser && dzengiAccount && (
+              <div
+                className="flex items-center gap-2 px-2.5 py-1 rounded-lg border border-white/[0.08] bg-[#11151D] text-xs"
+                title={
+                  dzengiAccount.updatedAt
+                    ? `Баланс Dzengi обновлён в ${new Date(dzengiAccount.updatedAt).toLocaleTimeString('ru-RU')}`
+                    : 'Баланс Dzengi'
+                }
+              >
+                <Wallet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                <span className="hidden sm:inline text-[11px] text-slate-400">
+                  Dzengi{dzengiDemo ? ' (Демо)' : ''}:
+                </span>
+                <span className="font-mono tabular-nums font-semibold text-emerald-300">
+                  $
+                  {(
+                    (dzengiAccount.usdFree > 0
+                      ? dzengiAccount.usdFree
+                      : dzengiAccount.leverageUsdFree) + dzengiAccount.usdLocked
+                  ).toLocaleString('en-US', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}
+                </span>
+                {dzengiPositions.length > 0 && (() => {
+                  const totalPnl = dzengiPositions.reduce(
+                    (acc, p) => acc + (p.unrealizedPnl ?? 0),
+                    0
+                  );
+                  return (
+                    <span
+                      className={`hidden md:inline font-mono tabular-nums text-[11px] font-medium ${
+                        totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}
+                    >
+                      ({totalPnl >= 0 ? '+' : ''}
+                      ${totalPnl.toFixed(2)})
+                    </span>
+                  );
+                })()}
+                <button
+                  type="button"
+                  onClick={() => fetchDzengiStatus()}
+                  disabled={dzengiLoading}
+                  title="Обновить баланс Dzengi"
+                  className="text-slate-400 hover:text-white transition-colors cursor-pointer disabled:opacity-40"
+                >
+                  <RefreshCw className={`w-3 h-3 ${dzengiLoading ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+            )}
+
             {isAuthLoading ? (
               <span className="text-xs text-slate-500 whitespace-nowrap">Профиль...</span>
             ) : authUser ? (

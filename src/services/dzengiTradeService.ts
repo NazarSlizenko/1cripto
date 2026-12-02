@@ -247,16 +247,31 @@ export async function fetchDzengiAccountSummary(): Promise<DzengiAccountSummary>
     }))
     .filter((b: DzengiBalanceInfo) => b.asset.length > 0 && (b.free > 0 || b.locked > 0 || b.asset.includes('USD')));
 
-  const usdBal = balances.find((b) => b.asset === 'USD');
-  const usdLevBal = balances.find((b) => b.asset === 'USD_LEVERAGE');
+  const usdEntries = balances.filter((b) => b.asset === 'USD');
+  const usdLevEntries = balances.filter((b) => b.asset === 'USD_LEVERAGE');
   const usdtBal = balances.find((b) => b.asset === 'USDT');
 
-  const usdFree = (usdBal?.free ?? 0) > 0 ? usdBal!.free : usdLevBal?.free ?? usdtBal?.free ?? 0;
-  const usdLocked = (usdBal?.locked ?? 0) + (usdLevBal?.locked ?? 0);
-  const leverageUsdFree = usdLevBal?.free ?? usdBal?.free ?? 0;
+  const sumUsdFree = usdEntries.reduce((acc, b) => acc + b.free, 0);
+  const sumUsdLevFree = usdLevEntries.reduce((acc, b) => acc + b.free, 0);
+  const sumUsdLocked =
+    usdEntries.reduce((acc, b) => acc + b.locked, 0) +
+    usdLevEntries.reduce((acc, b) => acc + b.locked, 0);
+
+  const primaryUsd = usdEntries.reduce<DzengiBalanceInfo | undefined>(
+    (best, cur) => (!best || cur.free + cur.locked > best.free + best.locked ? cur : best),
+    undefined
+  );
+  const primaryLev = usdLevEntries.reduce<DzengiBalanceInfo | undefined>(
+    (best, cur) => (!best || cur.free + cur.locked > best.free + best.locked ? cur : best),
+    undefined
+  );
+
+  const usdFree = sumUsdFree > 0 ? sumUsdFree : sumUsdLevFree > 0 ? sumUsdLevFree : usdtBal?.free ?? 0;
+  const usdLocked = sumUsdLocked;
+  const leverageUsdFree = sumUsdLevFree > 0 ? sumUsdLevFree : primaryUsd?.free ?? usdFree;
   const leverageAccountId =
-    usdLevBal?.accountId ||
-    usdBal?.accountId ||
+    primaryLev?.accountId ||
+    primaryUsd?.accountId ||
     (raw?.accountId ? String(raw.accountId) : undefined);
 
   return {
@@ -301,16 +316,34 @@ export async function fetchDzengiOpenPositions(): Promise<DzengiOpenPosition[]> 
     const rawSide = String(p.side || '').toUpperCase();
     const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || qty < 0;
     const sym = String(p.symbol || '');
+    const qtyAbs = Math.abs(qty);
+    const openPx = parseFloat(p.openPrice ?? p.entryPrice ?? '0') || 0;
+    const levNum = p.leverage !== undefined ? Number(p.leverage) : undefined;
+    const rawMargin = p.margin !== undefined ? parseFloat(p.margin) : undefined;
+    const rawCost = p.cost !== undefined ? parseFloat(p.cost) : undefined;
+    const estNotional = qtyAbs * openPx;
+    let marginUsd: number | undefined = rawMargin;
+    if (marginUsd === undefined || isNaN(marginUsd)) {
+      if (rawCost !== undefined && !isNaN(rawCost)) {
+        // В API Dzengi поле cost для leverage-позиций часто возвращает полный номинал (qty * price), а не маржу
+        const isNotionalCost =
+          levNum && levNum > 1 && estNotional > 0 && Math.abs(rawCost - estNotional) <= estNotional * 0.15;
+        marginUsd = isNotionalCost ? rawCost / levNum : rawCost;
+      } else if (estNotional > 0) {
+        marginUsd = estNotional / Math.max(1, levNum || 10);
+      }
+    }
+
     return {
       positionId: String(p.positionId ?? p.id ?? ''),
       symbol: sym,
       appSymbol: mapDzengiSymbolToAppSymbol(sym),
       side: isShort ? 'SHORT' : 'LONG',
-      quantity: Math.abs(qty),
-      openPrice: parseFloat(p.openPrice ?? p.entryPrice ?? '0') || 0,
+      quantity: qtyAbs,
+      openPrice: openPx,
       currentPrice: p.currentPrice !== undefined ? parseFloat(p.currentPrice) : undefined,
-      leverage: p.leverage !== undefined ? Number(p.leverage) : undefined,
-      marginUsd: p.cost !== undefined ? parseFloat(p.cost) : undefined,
+      leverage: levNum,
+      marginUsd,
       unrealizedPnl:
         p.upl !== undefined
           ? parseFloat(p.upl)
@@ -415,6 +448,7 @@ export async function executeDzengiTradeOrder(
     }
 
     let usdFree = input.previewAccountUsd ?? 1000;
+    let usdLocked = 0;
     let leverageAccountId: string | undefined;
     let openPositions: DzengiOpenPosition[] = [];
 
@@ -424,6 +458,7 @@ export async function executeDzengiTradeOrder(
         resolved.effectiveMode === 'LEVERAGE' && account.leverageUsdFree > 0
           ? account.leverageUsdFree
           : account.usdFree;
+      usdLocked = account.usdLocked;
       leverageAccountId = account.leverageAccountId;
       if (resolved.effectiveMode === 'LEVERAGE') {
         openPositions = await fetchDzengiOpenPositions().catch(() => []);
@@ -439,7 +474,7 @@ export async function executeDzengiTradeOrder(
       };
     }
 
-    // Проверка дублирующей позиции по тому же инструменту и суммарного риска
+    // Проверка дублирующей позиции по тому же инструменту
     if (resolved.effectiveMode === 'LEVERAGE') {
       const existingSame = openPositions.find(
         (p) => p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol
@@ -452,24 +487,26 @@ export async function executeDzengiTradeOrder(
           message: `Уже открыта позиция ${existingSame.side} по ${resolved.dzengiSymbol} (#${existingSame.positionId})`,
         };
       }
+    }
 
-      const usedMargin = openPositions.reduce(
+    // Проверка суммарной загрузки залога (маржи) по всем позициям и ордерам (только при лимите < 100%)
+    if (input.maxConcurrentExposurePercent < 100) {
+      const positionsMargin = openPositions.reduce(
         (acc, p) =>
           acc + (p.marginUsd ?? (p.quantity * p.openPrice) / Math.max(1, p.leverage || 10)),
         0
       );
+      const usedMargin = usdLocked > 0 ? usdLocked : positionsMargin;
       const totalEquity = usdFree + usedMargin;
       const requestedMargin = usdFree * (Math.max(1, Math.min(100, input.maxUsdPercent)) / 100);
-      if (
-        totalEquity > 0 &&
-        ((usedMargin + requestedMargin) / totalEquity) * 100 >
-          input.maxConcurrentExposurePercent
-      ) {
+      const projectedPct =
+        totalEquity > 0 ? ((usedMargin + requestedMargin) / totalEquity) * 100 : 0;
+      if (projectedPct > input.maxConcurrentExposurePercent + 1e-6) {
         return {
           ...baseLog,
           id: `dz-skip-${now}-${input.symbol}`,
           status: 'SKIPPED',
-          message: `Превышен лимит суммарной загрузки депозита (${input.maxConcurrentExposurePercent}%)`,
+          message: `Превышен лимит суммарной загрузки маржи USD (${projectedPct.toFixed(1)}% > ${input.maxConcurrentExposurePercent}%)`,
         };
       }
     }

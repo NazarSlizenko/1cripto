@@ -254,25 +254,78 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
         )}
 
         {account ? (
-          <div className="grid grid-cols-3 gap-2 pt-2 border-t border-white/[0.06] font-mono tabular-nums">
-            <div>
-              <div className="text-[10px] font-sans text-slate-500">Доступно USD</div>
-              <div className="text-xs font-semibold text-emerald-400 mt-0.5">
-                ${account.usdFree.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-500">Маржа / В ордерах</div>
-              <div className="text-xs font-semibold text-slate-200 mt-0.5">
-                ${account.usdLocked.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-              </div>
-            </div>
-            <div>
-              <div className="text-[10px] font-sans text-slate-500">Открыто позиций</div>
-              <div className="text-xs font-semibold text-sky-400 mt-0.5">
-                {positions.length}
-              </div>
-            </div>
+          <div className="space-y-2.5 pt-2 border-t border-white/[0.06]">
+            {(() => {
+              const totalPnl = positions.reduce(
+                (acc, p) => acc + (p.unrealizedPnl ?? 0),
+                0
+              );
+              const baseFree =
+                account.usdFree > 0 ? account.usdFree : account.leverageUsdFree;
+              const equity = baseFree + account.usdLocked + totalPnl;
+              const nonZeroAssets = account.balances.filter(
+                (b) => b.free > 0 || b.locked > 0
+              );
+              return (
+                <>
+                  <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">Общий баланс</div>
+                      <div className="text-xs font-semibold text-white mt-0.5">
+                        ${equity.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">Доступно USD</div>
+                      <div className="text-xs font-semibold text-emerald-400 mt-0.5">
+                        ${baseFree.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] font-sans text-slate-500">
+                        {positions.length > 0 ? `PnL (${positions.length})` : 'В ордерах'}
+                      </div>
+                      {positions.length > 0 ? (
+                        <div
+                          className={`text-xs font-semibold mt-0.5 ${
+                            totalPnl >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                          }`}
+                        >
+                          {totalPnl >= 0 ? '+' : ''}${totalPnl.toFixed(2)}
+                        </div>
+                      ) : (
+                        <div className="text-xs font-semibold text-slate-300 mt-0.5">
+                          ${account.usdLocked.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {nonZeroAssets.length > 0 && (
+                    <div className="pt-2 border-t border-white/[0.05] flex flex-wrap gap-1.5">
+                      {nonZeroAssets.slice(0, 8).map((bal, i) => (
+                        <div
+                          key={`${bal.asset}-${bal.accountId || i}`}
+                          className="px-2 py-1 rounded bg-[#11151D] border border-white/[0.06] text-[10px] font-mono tabular-nums flex items-center gap-1.5"
+                        >
+                          <span className="font-sans font-medium text-slate-400">
+                            {bal.asset}
+                          </span>
+                          <span className="text-slate-200 font-semibold">
+                            {bal.asset.includes('USD')
+                              ? `$${(bal.free + bal.locked).toLocaleString('en-US', {
+                                  minimumFractionDigits: 2,
+                                  maximumFractionDigits: 2,
+                                })}`
+                              : Number((bal.free + bal.locked).toFixed(6))}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </div>
         ) : configured ? (
           <div className="text-[11px] text-slate-400">
@@ -391,8 +444,11 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             </div>
           </div>
           <div>
-            <label className="block text-[10px] text-slate-400 mb-1">
-              Лимит загрузки USD ({config.maxConcurrentExposurePercent}%)
+            <label
+              className="block text-[10px] text-slate-400 mb-1"
+              title="Ограничивает суммарную маржу (залог) всех одновременно открытых сделок в % от баланса USD, без учёта умножения плечом."
+            >
+              Лимит маржи USD ({config.maxConcurrentExposurePercent}%)
             </label>
             <input
               type="range"
