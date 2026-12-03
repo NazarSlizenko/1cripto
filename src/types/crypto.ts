@@ -596,6 +596,11 @@ export interface DzengiTradeExecutionLog {
   price: number;
   stopLoss?: number | null;
   takeProfit?: number | null;
+  entryPrice?: number;
+  exitPrice?: number;
+  priceChangePercent?: number;
+  pnlPercent?: number;
+  pnlUsd?: number;
   orderId?: string;
   status: 'EXECUTED' | 'SIMULATED' | 'SKIPPED' | 'ERROR';
   message: string;

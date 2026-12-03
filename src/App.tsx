@@ -609,9 +609,12 @@ export default function App() {
       });
       const data = await res.json().catch(() => null);
       if (res.ok && data?.ok) {
+        if (data.log) {
+          setDzengiLogs((prev) => [data.log, ...prev].slice(0, 30));
+        }
         setDzengiFeedback({
           type: 'success',
-          message: `Позиция #${positionId} закрыта на Dzengi`,
+          message: data.log?.message || `Позиция #${positionId} закрыта на Dzengi`,
         });
         await fetchDzengiStatus(token);
       } else {

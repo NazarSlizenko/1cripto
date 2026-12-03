@@ -804,40 +804,85 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
               </span>
             )}
           </div>
-          <div className="divide-y divide-white/[0.06] max-h-[220px] overflow-y-auto">
-            {logs.slice(0, 15).map((log) => (
-              <div key={log.id} className="px-3 py-2 text-[11px] space-y-0.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`font-semibold ${
-                      log.status === 'EXECUTED'
-                        ? 'text-emerald-400'
-                        : log.status === 'SIMULATED'
-                        ? 'text-amber-300'
-                        : log.status === 'ERROR'
-                        ? 'text-rose-400'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    {log.status === 'EXECUTED'
-                      ? 'ИСПОЛНЕНО'
-                      : log.status === 'SIMULATED'
-                      ? 'СИМУЛЯЦИЯ'
-                      : log.status === 'ERROR'
-                      ? 'ОШИБКА'
-                      : 'ПРОПУЩЕНО'}
-                  </span>
-                  <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                    {new Date(log.timestamp).toLocaleTimeString('ru-RU', {
-                      hour: '2-digit',
-                      minute: '2-digit',
-                      second: '2-digit',
-                    })}
-                  </span>
+          <div className="divide-y divide-white/[0.06] max-h-[260px] overflow-y-auto">
+            {logs.slice(0, 15).map((log) => {
+              const hasOutcome = typeof log.priceChangePercent === 'number';
+              const pxPct = log.priceChangePercent ?? 0;
+              const pnlPct = log.pnlPercent;
+              return (
+                <div key={log.id} className="px-3 py-2 text-[11px] space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span
+                        className={`font-semibold shrink-0 ${
+                          log.status === 'EXECUTED'
+                            ? 'text-emerald-400'
+                            : log.status === 'SIMULATED'
+                            ? 'text-amber-300'
+                            : log.status === 'ERROR'
+                            ? 'text-rose-400'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {log.status === 'EXECUTED'
+                          ? 'ИСПОЛНЕНО'
+                          : log.status === 'SIMULATED'
+                          ? 'СИМУЛЯЦИЯ'
+                          : log.status === 'ERROR'
+                          ? 'ОШИБКА'
+                          : 'ПРОПУЩЕНО'}
+                      </span>
+
+                      {hasOutcome && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-mono tabular-nums text-[10px] font-semibold ${
+                            pxPct >= 0
+                              ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
+                              : 'bg-rose-500/15 text-rose-300 border border-rose-500/25'
+                          }`}
+                        >
+                          Цена {pxPct >= 0 ? '+' : ''}
+                          {pxPct.toFixed(2)}%
+                        </span>
+                      )}
+
+                      {typeof pnlPct === 'number' && (log.leverage > 1 || typeof log.pnlUsd === 'number') && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded font-mono tabular-nums text-[10px] font-semibold ${
+                            pnlPct >= 0
+                              ? 'bg-sky-500/15 text-sky-300 border border-sky-500/25'
+                              : 'bg-rose-500/15 text-rose-300 border border-rose-500/25'
+                          }`}
+                        >
+                          Итог {pnlPct >= 0 ? '+' : ''}
+                          {pnlPct.toFixed(2)}%
+                          {typeof log.pnlUsd === 'number' && !isNaN(log.pnlUsd)
+                            ? ` (${log.pnlUsd >= 0 ? '+' : ''}$${log.pnlUsd.toFixed(2)})`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    <span className="text-[10px] font-mono tabular-nums text-slate-500 shrink-0">
+                      {new Date(log.timestamp).toLocaleTimeString('ru-RU', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                        second: '2-digit',
+                      })}
+                    </span>
+                  </div>
+
+                  {hasOutcome && log.entryPrice && log.exitPrice && (
+                    <div className="text-[10px] font-mono tabular-nums text-slate-400">
+                      Вход ${formatCryptoPrice(log.entryPrice, log.symbol)} → Выход $
+                      {formatCryptoPrice(log.exitPrice, log.symbol)}
+                    </div>
+                  )}
+
+                  <div className="text-slate-300 leading-snug">{log.message}</div>
                 </div>
-                <div className="text-slate-300 leading-snug">{log.message}</div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </div>
       )}

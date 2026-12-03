@@ -15,6 +15,7 @@ import {
   CryptoSymbol,
   DEFAULT_DZENGI_TRADE_CONFIG,
   DzengiAutoTradeConfig,
+  DzengiOpenPosition,
   DzengiTradeExecutionLog,
   ExchangeId,
   KeaConfig,
@@ -31,8 +32,10 @@ import { fetchHistoricalCandles, fetchLatestSpotPrice } from './src/services/exc
 import {
   closeDzengiPositionById,
   closeMatchingDzengiPositions,
+  createDzengiCloseLogFromPosition,
   executeDzengiTradeOrder,
   fetchDzengiAccountSummary,
+  fetchDzengiClosedHistory,
   fetchDzengiLeverageSettings,
   fetchDzengiOpenPositions,
   isDzengiTradingConfigured,
@@ -157,6 +160,13 @@ let botState: ServerBotState = { ...defaultState };
 const sentSet = new Set<string>();
 const executedTradeSignalIds = new Set<string>();
 const dzengiExecutionLogs: DzengiTradeExecutionLog[] = [];
+const knownDzengiPositions = new Map<string, DzengiOpenPosition>();
+const recentlyClosedPositionIds = new Set<string>();
+const simulatedPositionsByKey = new Map<
+  string,
+  { side: 'LONG' | 'SHORT'; entryPrice: number; leverage: number; marginUsd: number; quantity: number }
+>();
+let hasSyncedInitialDzengiPositions = false;
 const persistedTradeIds = new Set<string>();
 const cachedUserConfigByUid = new Map<string, string>();
 let ownerUidLock: string | null = null;
@@ -541,6 +551,67 @@ function appendDzengiLog(log: DzengiTradeExecutionLog): void {
   }
 }
 
+function markClosedPositionId(positionId: string): void {
+  if (!positionId) return;
+  recentlyClosedPositionIds.add(positionId);
+  if (recentlyClosedPositionIds.size > 200) {
+    const first = recentlyClosedPositionIds.values().next().value;
+    if (first) recentlyClosedPositionIds.delete(first);
+  }
+}
+
+async function syncKnownDzengiPositions(
+  currentPositions: DzengiOpenPosition[]
+): Promise<void> {
+  if (!hasSyncedInitialDzengiPositions) {
+    for (const p of currentPositions) {
+      if (p.positionId) knownDzengiPositions.set(p.positionId, p);
+    }
+    hasSyncedInitialDzengiPositions = true;
+    return;
+  }
+
+  const currentMap = new Map<string, DzengiOpenPosition>();
+  for (const p of currentPositions) {
+    if (p.positionId) currentMap.set(p.positionId, p);
+  }
+
+  const disappeared: DzengiOpenPosition[] = [];
+  for (const [pid, prevPos] of knownDzengiPositions.entries()) {
+    if (!currentMap.has(pid) && !recentlyClosedPositionIds.has(pid)) {
+      disappeared.push(prevPos);
+    }
+  }
+
+  if (disappeared.length > 0) {
+    const history = await fetchDzengiClosedHistory(25).catch(() => []);
+    for (const prevPos of disappeared) {
+      markClosedPositionId(prevPos.positionId);
+      const histItem = history.find((h) => h.positionId === prevPos.positionId);
+      let closePrice = histItem?.closePrice;
+      if (!closePrice || closePrice <= 0) {
+        const spot = prevPos.appSymbol
+          ? await fetchLatestSpotPrice(prevPos.appSymbol).catch(() => null)
+          : null;
+        closePrice = spot || prevPos.currentPrice || prevPos.openPrice;
+      }
+      const closeLog = createDzengiCloseLogFromPosition({
+        position: prevPos,
+        closePrice,
+        realizedProfit: histItem?.profit,
+        signalType: 'SL / TP / Биржа',
+        status: 'EXECUTED',
+      });
+      appendDzengiLog(closeLog);
+    }
+  }
+
+  knownDzengiPositions.clear();
+  for (const [pid, pos] of currentMap.entries()) {
+    knownDzengiPositions.set(pid, pos);
+  }
+}
+
 function getEntrySideFromSignal(signalType: string): 'BUY' | 'SELL' | null {
   if (
     signalType === 'OVERSOLD_BUY' ||
@@ -579,12 +650,14 @@ async function handleAutoTradeForClosedSignal(
     signalEvent.type === 'KEA EXIT';
 
   for (const rule of matchingRules) {
+    const simKey = `${rule.symbol}:${strategyId}`;
     if (entrySide) {
       if ((signalEvent.confluenceScore ?? 1) < cfg.minConfluenceScore) continue;
       const tradeKey = `open:${rule.id}:${signalEvent.id}`;
       if (executedTradeSignalIds.has(tradeKey)) continue;
       executedTradeSignalIds.add(tradeKey);
 
+      const entryPx = livePrice || signalEvent.price;
       const log = await executeDzengiTradeOrder({
         symbol: rule.symbol,
         strategyId,
@@ -593,7 +666,7 @@ async function handleAutoTradeForClosedSignal(
         marketMode: rule.marketMode,
         leverage: rule.leverage,
         maxUsdPercent: rule.maxUsdPercent,
-        currentPrice: livePrice || signalEvent.price,
+        currentPrice: entryPx,
         attachSlTp: rule.attachSlTp,
         stopLoss: signalEvent.stopPrice,
         targetPrice: signalEvent.targetPrice,
@@ -601,6 +674,16 @@ async function handleAutoTradeForClosedSignal(
         maxConcurrentExposurePercent: cfg.maxConcurrentExposurePercent,
       });
       appendDzengiLog(log);
+
+      if (cfg.dryRun && log.status === 'SIMULATED' && entryPx > 0) {
+        simulatedPositionsByKey.set(simKey, {
+          side: entrySide === 'SELL' ? 'SHORT' : 'LONG',
+          entryPrice: entryPx,
+          leverage: log.leverage,
+          marginUsd: log.marginUsd,
+          quantity: log.quantity,
+        });
+      }
 
       if (
         (log.status === 'EXECUTED' || log.status === 'ERROR') &&
@@ -618,15 +701,32 @@ async function handleAutoTradeForClosedSignal(
       if (executedTradeSignalIds.has(closeKey)) continue;
       executedTradeSignalIds.add(closeKey);
 
+      const simPos = simulatedPositionsByKey.get(simKey);
       const closeLogs = await closeMatchingDzengiPositions({
         symbol: rule.symbol,
         strategyId,
         signalType: signalEvent.type,
         dryRun: cfg.dryRun,
         marketMode: rule.marketMode,
+        currentPrice: livePrice || signalEvent.price,
+        simulatedPosition: simPos,
+        onClosedPositionId: markClosedPositionId,
       });
+      if (cfg.dryRun) {
+        simulatedPositionsByKey.delete(simKey);
+      }
       for (const cl of closeLogs) {
         appendDzengiLog(cl);
+        if (
+          cl.status === 'EXECUTED' &&
+          botState.telegramConfig.botToken.trim() &&
+          botState.telegramConfig.chatId.trim()
+        ) {
+          await sendTelegramAlert(
+            botState.telegramConfig,
+            `✅ <b>Dzengi Закрытие (${signalEvent.strategyName})</b>\n${cl.message}`
+          ).catch(() => {});
+        }
       }
     }
   }
@@ -661,6 +761,13 @@ async function runServerMarketScan(): Promise<void> {
 
     if (!canSendTg && !canAutoTrade) {
       return;
+    }
+
+    if (canAutoTrade && !dzengiTradeConfig.dryRun && isDzengiTradingConfigured().configured) {
+      const livePos = await fetchDzengiOpenPositions().catch(() => null);
+      if (livePos) {
+        await syncKnownDzengiPositions(livePos);
+      }
     }
 
     const minScore = telegramConfig.minConfluenceScore ?? 1;
@@ -1110,6 +1217,7 @@ async function startServer() {
           ]);
           account = acc;
           positions = pos;
+          await syncKnownDzengiPositions(pos);
         } catch (err: any) {
           accountError = err?.message || 'Не удалось получить баланс аккаунта Dzengi';
         }
@@ -1273,11 +1381,47 @@ async function startServer() {
       if (!positionId || positionId.length > 80) {
         return res.status(400).json({ error: 'Некорректный positionId' });
       }
+
+      let pos = knownDzengiPositions.get(positionId);
+      if (!pos) {
+        const list = await fetchDzengiOpenPositions().catch(() => []);
+        pos = list.find((p) => p.positionId === positionId);
+      }
+
+      markClosedPositionId(positionId);
       const closed = await closeDzengiPositionById(positionId);
       if (!closed.ok) {
         return res.status(400).json({ ok: false, error: closed.error });
       }
-      res.json({ ok: true, result: closed.result });
+
+      let closeLog: DzengiTradeExecutionLog | undefined;
+      if (pos) {
+        const resData = closed.result || {};
+        const rawClosePx = parseFloat(
+          resData.closePrice ?? resData.price ?? resData.avgPrice ?? ''
+        );
+        let closePrice =
+          !isNaN(rawClosePx) && rawClosePx > 0 ? rawClosePx : pos.currentPrice || 0;
+        if (closePrice <= 0 && pos.appSymbol) {
+          closePrice = (await fetchLatestSpotPrice(pos.appSymbol).catch(() => null)) || pos.openPrice;
+        }
+        const rawProfit = parseFloat(
+          resData.rpl ?? resData.profit ?? resData.realizedProfit ?? ''
+        );
+        const realizedProfit = !isNaN(rawProfit) ? rawProfit : pos.unrealizedPnl;
+
+        closeLog = createDzengiCloseLogFromPosition({
+          position: pos,
+          closePrice: closePrice || pos.openPrice,
+          realizedProfit,
+          signalType: 'MANUAL CLOSE',
+          status: 'EXECUTED',
+        });
+        appendDzengiLog(closeLog);
+        knownDzengiPositions.delete(positionId);
+      }
+
+      res.json({ ok: true, result: closed.result, log: closeLog });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Ошибка закрытия позиции Dzengi' });
     }

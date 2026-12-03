@@ -640,18 +640,209 @@ export async function executeDzengiTradeOrder(
   }
 }
 
+export interface DzengiClosedHistoryItem {
+  positionId: string;
+  symbol: string;
+  openPrice?: number;
+  closePrice?: number;
+  profit?: number;
+  closeTimestamp?: number;
+}
+
+export async function fetchDzengiClosedHistory(
+  limit: number = 25
+): Promise<DzengiClosedHistoryItem[]> {
+  if (!isDzengiTradingConfigured().configured) return [];
+  try {
+    const raw = await dzengiSignedRequest<any>('GET', '/api/v2/tradingPositionsHistory', {
+      limit,
+    });
+    const list = Array.isArray(raw?.history)
+      ? raw.history
+      : Array.isArray(raw?.positions)
+      ? raw.positions
+      : Array.isArray(raw)
+      ? raw
+      : [];
+
+    return list.map((h: any) => ({
+      positionId: String(h.positionId ?? h.id ?? ''),
+      symbol: String(h.symbol || ''),
+      openPrice:
+        h.openPrice !== undefined ? parseFloat(h.openPrice) : undefined,
+      closePrice:
+        h.closePrice !== undefined
+          ? parseFloat(h.closePrice)
+          : h.price !== undefined
+          ? parseFloat(h.price)
+          : undefined,
+      profit:
+        h.rpl !== undefined
+          ? parseFloat(h.rpl)
+          : h.profit !== undefined
+          ? parseFloat(h.profit)
+          : h.realizedProfit !== undefined
+          ? parseFloat(h.realizedProfit)
+          : undefined,
+      closeTimestamp: h.closeTimestamp
+        ? Number(h.closeTimestamp)
+        : h.timestamp
+        ? Number(h.timestamp)
+        : undefined,
+    }));
+  } catch {
+    return [];
+  }
+}
+
+export function computeDzengiTradeOutcome(params: {
+  openPrice: number;
+  closePrice: number;
+  side: 'LONG' | 'SHORT';
+  leverage?: number;
+  marginUsd?: number;
+  realizedProfit?: number;
+}): {
+  entryPrice: number;
+  exitPrice: number;
+  priceChangePercent: number;
+  pnlPercent: number;
+  pnlUsd?: number;
+} {
+  const entryPrice = params.openPrice > 0 ? params.openPrice : 0;
+  const exitPrice = params.closePrice > 0 ? params.closePrice : entryPrice;
+  const priceChangePercent =
+    entryPrice > 0 ? ((exitPrice - entryPrice) / entryPrice) * 100 : 0;
+  const directionalMove =
+    params.side === 'SHORT' ? -priceChangePercent : priceChangePercent;
+  const lev = Math.max(1, params.leverage || 1);
+  const pnlPercent = directionalMove * lev;
+  const pnlUsd =
+    typeof params.realizedProfit === 'number' && !isNaN(params.realizedProfit)
+      ? params.realizedProfit
+      : params.marginUsd && params.marginUsd > 0
+      ? (params.marginUsd * pnlPercent) / 100
+      : undefined;
+
+  return {
+    entryPrice,
+    exitPrice,
+    priceChangePercent,
+    pnlPercent,
+    pnlUsd,
+  };
+}
+
+function formatOutcomeSuffix(outcome: {
+  entryPrice: number;
+  exitPrice: number;
+  priceChangePercent: number;
+  pnlPercent: number;
+  pnlUsd?: number;
+}): string {
+  const pxSign = outcome.priceChangePercent >= 0 ? '+' : '';
+  const pnlSign = outcome.pnlPercent >= 0 ? '+' : '';
+  const usdText =
+    typeof outcome.pnlUsd === 'number' && !isNaN(outcome.pnlUsd)
+      ? ` (${outcome.pnlUsd >= 0 ? '+' : ''}$${outcome.pnlUsd.toFixed(2)})`
+      : '';
+  return `цена ${pxSign}${outcome.priceChangePercent.toFixed(2)}% | итог ${pnlSign}${outcome.pnlPercent.toFixed(2)}%${usdText}`;
+}
+
+export function createDzengiCloseLogFromPosition(params: {
+  position: DzengiOpenPosition;
+  closePrice: number;
+  realizedProfit?: number;
+  strategyId?: StrategyId;
+  signalType: string;
+  status: 'EXECUTED' | 'SIMULATED' | 'ERROR';
+  errorMessage?: string;
+}): DzengiTradeExecutionLog {
+  const pos = params.position;
+  const now = Date.now();
+  const appSymbol =
+    pos.appSymbol || mapDzengiSymbolToAppSymbol(pos.symbol) || 'BTCUSDT';
+  const lev = pos.leverage || 1;
+  const outcome = computeDzengiTradeOutcome({
+    openPrice: pos.openPrice,
+    closePrice: params.closePrice || pos.currentPrice || pos.openPrice,
+    side: pos.side,
+    leverage: lev,
+    marginUsd: pos.marginUsd,
+    realizedProfit:
+      typeof params.realizedProfit === 'number'
+        ? params.realizedProfit
+        : pos.unrealizedPnl,
+  });
+
+  const suffix =
+    outcome.entryPrice > 0 ? ` — ${formatOutcomeSuffix(outcome)}` : '';
+
+  return {
+    id: `dz-close-${now}-${pos.positionId || appSymbol}`,
+    timestamp: now,
+    symbol: appSymbol,
+    dzengiSymbol: pos.symbol,
+    strategyId: params.strategyId || 'bj_bot',
+    signalType: params.signalType,
+    action: 'CLOSE',
+    side: 'CLOSE',
+    marketMode: lev > 1 ? 'LEVERAGE' : 'SPOT',
+    leverage: lev,
+    maxUsdPercent: 0,
+    marginUsd: pos.marginUsd || 0,
+    notionalUsd: pos.quantity * outcome.exitPrice,
+    quantity: pos.quantity,
+    price: outcome.exitPrice,
+    entryPrice: outcome.entryPrice,
+    exitPrice: outcome.exitPrice,
+    priceChangePercent: outcome.priceChangePercent,
+    pnlPercent: outcome.pnlPercent,
+    pnlUsd: outcome.pnlUsd,
+    orderId: pos.positionId,
+    status: params.status,
+    message:
+      params.status === 'ERROR'
+        ? params.errorMessage || 'Ошибка закрытия позиции'
+        : `${
+            params.status === 'SIMULATED' ? 'Симуляция закрытия' : 'Закрыто'
+          } #${pos.positionId || 'sim'} (${pos.symbol} · ${pos.side})${suffix}`,
+  };
+}
+
 export async function closeMatchingDzengiPositions(params: {
   symbol: CryptoSymbol;
   strategyId: StrategyId;
   signalType: string;
   dryRun: boolean;
   marketMode: DzengiMarketMode;
+  currentPrice?: number;
+  simulatedPosition?: {
+    side: 'LONG' | 'SHORT';
+    entryPrice: number;
+    leverage: number;
+    marginUsd: number;
+    quantity: number;
+  };
+  onClosedPositionId?: (positionId: string) => void;
 }): Promise<DzengiTradeExecutionLog[]> {
   const resolved = resolveDzengiOrderSymbol(params.symbol, params.marketMode);
   if (!resolved || resolved.effectiveMode !== 'LEVERAGE') return [];
   const now = Date.now();
 
   if (params.dryRun) {
+    const simPos = params.simulatedPosition;
+    const exitPx = params.currentPrice || simPos?.entryPrice || 0;
+    const entryPx = simPos?.entryPrice || exitPx;
+    const outcome = computeDzengiTradeOutcome({
+      openPrice: entryPx,
+      closePrice: exitPx,
+      side: simPos?.side || 'LONG',
+      leverage: simPos?.leverage || 1,
+      marginUsd: simPos?.marginUsd || 0,
+    });
+    const suffix = entryPx > 0 && exitPx > 0 ? ` — ${formatOutcomeSuffix(outcome)}` : '';
+
     return [
       {
         id: `dz-sim-close-${now}-${params.symbol}`,
@@ -663,14 +854,19 @@ export async function closeMatchingDzengiPositions(params: {
         action: 'CLOSE',
         side: 'CLOSE',
         marketMode: 'LEVERAGE',
-        leverage: 1,
+        leverage: simPos?.leverage || 1,
         maxUsdPercent: 0,
-        marginUsd: 0,
-        notionalUsd: 0,
-        quantity: 0,
-        price: 0,
+        marginUsd: simPos?.marginUsd || 0,
+        notionalUsd: (simPos?.quantity || 0) * exitPx,
+        quantity: simPos?.quantity || 0,
+        price: exitPx,
+        entryPrice: entryPx > 0 ? entryPx : undefined,
+        exitPrice: exitPx > 0 ? exitPx : undefined,
+        priceChangePercent: entryPx > 0 ? outcome.priceChangePercent : undefined,
+        pnlPercent: entryPx > 0 ? outcome.pnlPercent : undefined,
+        pnlUsd: entryPx > 0 ? outcome.pnlUsd : undefined,
         status: 'SIMULATED',
-        message: `Симуляция закрытия позиции по ${resolved.dzengiSymbol} (${params.signalType})`,
+        message: `Симуляция закрытия ${resolved.dzengiSymbol} (${params.signalType})${suffix}`,
       },
     ];
   }
@@ -684,29 +880,32 @@ export async function closeMatchingDzengiPositions(params: {
     );
     const logs: DzengiTradeExecutionLog[] = [];
     for (const pos of matching) {
+      params.onClosedPositionId?.(pos.positionId);
       const closed = await closeDzengiPositionById(pos.positionId);
-      logs.push({
-        id: `dz-close-${now}-${pos.positionId}`,
-        timestamp: Date.now(),
-        symbol: params.symbol,
-        dzengiSymbol: pos.symbol,
-        strategyId: params.strategyId,
-        signalType: params.signalType,
-        action: 'CLOSE',
-        side: 'CLOSE',
-        marketMode: 'LEVERAGE',
-        leverage: pos.leverage || 1,
-        maxUsdPercent: 0,
-        marginUsd: pos.marginUsd || 0,
-        notionalUsd: pos.quantity * (pos.currentPrice || pos.openPrice),
-        quantity: pos.quantity,
-        price: pos.currentPrice || pos.openPrice,
-        orderId: pos.positionId,
-        status: closed.ok ? 'EXECUTED' : 'ERROR',
-        message: closed.ok
-          ? `Позиция #${pos.positionId} (${pos.symbol}) закрыта по сигналу ${params.signalType}`
-          : closed.error || 'Ошибка закрытия позиции',
-      });
+      const resData = closed.result || {};
+      const closePriceRaw = parseFloat(
+        resData.closePrice ?? resData.price ?? resData.avgPrice ?? ''
+      );
+      const closePrice =
+        !isNaN(closePriceRaw) && closePriceRaw > 0
+          ? closePriceRaw
+          : pos.currentPrice || params.currentPrice || pos.openPrice;
+      const profitRaw = parseFloat(
+        resData.rpl ?? resData.profit ?? resData.realizedProfit ?? ''
+      );
+      const realizedProfit = !isNaN(profitRaw) ? profitRaw : pos.unrealizedPnl;
+
+      logs.push(
+        createDzengiCloseLogFromPosition({
+          position: pos,
+          closePrice,
+          realizedProfit,
+          strategyId: params.strategyId,
+          signalType: params.signalType,
+          status: closed.ok ? 'EXECUTED' : 'ERROR',
+          errorMessage: closed.error,
+        })
+      );
     }
     return logs;
   } catch (err: any) {
