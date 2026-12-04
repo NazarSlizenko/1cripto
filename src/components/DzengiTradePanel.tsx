@@ -99,15 +99,24 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
 
   const draftAssetInfo = useMemo(() => getAssetInfo(draftSymbol), [draftSymbol]);
   const supportsLeverage = Boolean(draftAssetInfo.dzengiTradeLeverage);
+  const supportsSpot = Boolean(draftAssetInfo.dzengiTradeSpot);
   const effectiveDraftMode: DzengiMarketMode =
-    draftMode === 'LEVERAGE' && supportsLeverage ? 'LEVERAGE' : 'SPOT';
+    draftMode === 'LEVERAGE' && supportsLeverage
+      ? 'LEVERAGE'
+      : draftMode === 'SPOT' && supportsSpot
+      ? 'SPOT'
+      : supportsLeverage
+      ? 'LEVERAGE'
+      : 'SPOT';
   const resolvedDraft = resolveDzengiOrderSymbol(draftSymbol, effectiveDraftMode);
 
   useEffect(() => {
     if (!supportsLeverage && draftMode === 'LEVERAGE') {
       setDraftMode('SPOT');
+    } else if (!supportsSpot && draftMode === 'SPOT') {
+      setDraftMode('LEVERAGE');
     }
-  }, [supportsLeverage, draftMode]);
+  }, [supportsLeverage, supportsSpot, draftMode]);
 
   useEffect(() => {
     if (!isAuthenticated || effectiveDraftMode !== 'LEVERAGE') {
@@ -522,8 +531,9 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
               </button>
               <button
                 type="button"
+                disabled={!supportsSpot}
                 onClick={() => setDraftMode('SPOT')}
-                className={`py-1.5 rounded text-[11px] font-medium transition-colors cursor-pointer ${
+                className={`py-1.5 rounded text-[11px] font-medium transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                   effectiveDraftMode === 'SPOT'
                     ? 'bg-[#222936] text-white font-semibold'
                     : 'text-slate-400 hover:text-slate-200'
@@ -540,7 +550,7 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             </label>
             {effectiveDraftMode === 'LEVERAGE' ? (
               <div className="flex items-center gap-1 flex-wrap">
-                {availableLeverages.slice(0, 4).map((lev) => (
+                {availableLeverages.slice(0, 6).map((lev) => (
                   <button
                     key={lev}
                     type="button"
@@ -560,6 +570,12 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             )}
           </div>
         </div>
+
+        {!supportsLeverage && (
+          <div className="text-[10px] leading-snug text-amber-300/80 bg-amber-500/5 border border-amber-500/20 rounded-lg px-2.5 py-1.5">
+            В публичном API Dzengi для {draftAssetInfo.baseAsset} открыт только Спот. Торговля с Левереджем по API доступна для BTC, ETH, XRP, LTC, BCH, SHIB, Gold, Silver, Oil, Gas, US500, US100, US30 и EUR/USD.
+          </div>
+        )}
 
         <div>
           <div className="flex items-center justify-between text-[11px] mb-1">

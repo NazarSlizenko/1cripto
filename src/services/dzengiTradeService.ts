@@ -208,9 +208,13 @@ function decimalsFromStep(step: number): number {
 }
 
 function floorToStep(value: number, step: number, maxDecimals: number = 8): number {
-  if (!step || step <= 0) return value;
-  const inv = Math.round(1 / step);
+  if (!step || step <= 0 || !isFinite(value)) return value;
   const dec = Math.min(maxDecimals, decimalsFromStep(step));
+  if (step >= 1) {
+    const floored = Math.floor((value + 1e-9) / step) * step;
+    return Number(floored.toFixed(dec));
+  }
+  const inv = Math.round(1 / step);
   const floored = Math.floor(value * inv + 1e-9) / inv;
   return Number(floored.toFixed(dec));
 }
@@ -311,52 +315,58 @@ export async function fetchDzengiOpenPositions(): Promise<DzengiOpenPosition[]> 
     ? raw
     : [];
 
-  return list.map((p: any) => {
-    const qty = parseFloat(p.openQuantity ?? p.quantity ?? '0') || 0;
-    const rawSide = String(p.side || '').toUpperCase();
-    const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || qty < 0;
-    const sym = String(p.symbol || '');
-    const qtyAbs = Math.abs(qty);
-    const openPx = parseFloat(p.openPrice ?? p.entryPrice ?? '0') || 0;
-    const levNum = p.leverage !== undefined ? Number(p.leverage) : undefined;
-    const rawMargin = p.margin !== undefined ? parseFloat(p.margin) : undefined;
-    const rawCost = p.cost !== undefined ? parseFloat(p.cost) : undefined;
-    const estNotional = qtyAbs * openPx;
-    let marginUsd: number | undefined = rawMargin;
-    if (marginUsd === undefined || isNaN(marginUsd)) {
-      if (rawCost !== undefined && !isNaN(rawCost)) {
-        // В API Dzengi поле cost для leverage-позиций часто возвращает полный номинал (qty * price), а не маржу
-        const isNotionalCost =
-          levNum && levNum > 1 && estNotional > 0 && Math.abs(rawCost - estNotional) <= estNotional * 0.15;
-        marginUsd = isNotionalCost ? rawCost / levNum : rawCost;
-      } else if (estNotional > 0) {
-        marginUsd = estNotional / Math.max(1, levNum || 10);
+  return list
+    .filter((p: any) => {
+      const qty = parseFloat(p.openQuantity ?? p.quantity ?? '0') || 0;
+      const st = String(p.state ?? p.status ?? '').toUpperCase();
+      return Math.abs(qty) > 0 && st !== 'CLOSED' && st !== 'CANCELLED' && st !== 'REJECTED';
+    })
+    .map((p: any) => {
+      const qty = parseFloat(p.openQuantity ?? p.quantity ?? '0') || 0;
+      const rawSide = String(p.side || '').toUpperCase();
+      const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || qty < 0;
+      const sym = String(p.symbol || '');
+      const qtyAbs = Math.abs(qty);
+      const openPx = parseFloat(p.openPrice ?? p.entryPrice ?? '0') || 0;
+      const levNum = p.leverage !== undefined ? Number(p.leverage) : undefined;
+      const rawMargin = p.margin !== undefined ? parseFloat(p.margin) : undefined;
+      const rawCost = p.cost !== undefined ? parseFloat(p.cost) : undefined;
+      const estNotional = qtyAbs * openPx;
+      let marginUsd: number | undefined = rawMargin;
+      if (marginUsd === undefined || isNaN(marginUsd)) {
+        if (rawCost !== undefined && !isNaN(rawCost)) {
+          // В API Dzengi поле cost для leverage-позиций часто возвращает полный номинал (qty * price), а не маржу
+          const isNotionalCost =
+            levNum && levNum > 1 && estNotional > 0 && Math.abs(rawCost - estNotional) <= estNotional * 0.15;
+          marginUsd = isNotionalCost ? rawCost / levNum : rawCost;
+        } else if (estNotional > 0) {
+          marginUsd = estNotional / Math.max(1, levNum || 10);
+        }
       }
-    }
 
-    return {
-      positionId: String(p.positionId ?? p.id ?? ''),
-      symbol: sym,
-      appSymbol: mapDzengiSymbolToAppSymbol(sym),
-      side: isShort ? 'SHORT' : 'LONG',
-      quantity: qtyAbs,
-      openPrice: openPx,
-      currentPrice: p.currentPrice !== undefined ? parseFloat(p.currentPrice) : undefined,
-      leverage: levNum,
-      marginUsd,
-      unrealizedPnl:
-        p.upl !== undefined
-          ? parseFloat(p.upl)
-          : p.unrealizedProfit !== undefined
-          ? parseFloat(p.unrealizedProfit)
-          : undefined,
-      stopLoss: p.stopLoss !== undefined && p.stopLoss !== null ? parseFloat(p.stopLoss) : null,
-      takeProfit:
-        p.takeProfit !== undefined && p.takeProfit !== null ? parseFloat(p.takeProfit) : null,
-      accountId: p.accountId ? String(p.accountId) : undefined,
-      openTimestamp: p.openTimestamp ? Number(p.openTimestamp) : undefined,
-    };
-  });
+      return {
+        positionId: String(p.positionId ?? p.id ?? ''),
+        symbol: sym,
+        appSymbol: mapDzengiSymbolToAppSymbol(sym),
+        side: isShort ? 'SHORT' : 'LONG',
+        quantity: qtyAbs,
+        openPrice: openPx,
+        currentPrice: p.currentPrice !== undefined ? parseFloat(p.currentPrice) : undefined,
+        leverage: levNum,
+        marginUsd,
+        unrealizedPnl:
+          p.upl !== undefined
+            ? parseFloat(p.upl)
+            : p.unrealizedProfit !== undefined
+            ? parseFloat(p.unrealizedProfit)
+            : undefined,
+        stopLoss: p.stopLoss !== undefined && p.stopLoss !== null ? parseFloat(p.stopLoss) : null,
+        takeProfit:
+          p.takeProfit !== undefined && p.takeProfit !== null ? parseFloat(p.takeProfit) : null,
+        accountId: p.accountId ? String(p.accountId) : undefined,
+        openTimestamp: p.openTimestamp ? Number(p.openTimestamp) : undefined,
+      };
+    });
 }
 
 export async function closeDzengiPositionById(
@@ -480,11 +490,17 @@ export async function executeDzengiTradeOrder(
         (p) => p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol
       );
       if (existingSame) {
+        const stratLabel =
+          input.strategyId === 'bj_bot'
+            ? 'Bj Bot'
+            : input.strategyId === 'kea_alpha'
+            ? 'KEA-30m'
+            : 'RSI+BB';
         return {
           ...baseLog,
           id: `dz-skip-${now}-${input.symbol}`,
           status: 'SKIPPED',
-          message: `Уже открыта позиция ${existingSame.side} по ${resolved.dzengiSymbol} (#${existingSame.positionId})`,
+          message: `Защита от дубля (${stratLabel} · ${input.side}): по ${resolved.dzengiSymbol} уже открыта позиция ${existingSame.side} (#${existingSame.positionId})`,
         };
       }
     }

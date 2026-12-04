@@ -16,12 +16,19 @@ export type CryptoSymbol =
   | 'SUIUSDT'
   | 'LINKUSDT'
   | 'NEARUSDT'
+  | 'LTCUSDT'
+  | 'BCHUSDT'
+  | 'SHIBUSDT'
   | 'GOLD'
   | 'SILVER'
+  | 'OIL'
+  | 'NATGAS'
   | 'US500'
-  | 'US100';
+  | 'US100'
+  | 'US30'
+  | 'EURUSD';
 
-export type AssetCategory = 'crypto' | 'commodity' | 'index';
+export type AssetCategory = 'crypto' | 'commodity' | 'index' | 'forex';
 export type AssetSourceExchange = 'binance' | 'dzengi';
 
 export interface CryptoAssetInfo {
@@ -154,9 +161,11 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     name: 'Gram',
     category: 'crypto',
     sourceExchange: 'binance',
+    dzengiSymbol: 'GRAM/USD',
+    dzengiTradeSpot: 'GRAM/USD',
     coinbaseProduct: '',
     krakenPair: '',
-    seedPrice: 0.99,
+    seedPrice: 0.815,
     decimals: 4,
   },
   {
@@ -197,6 +206,48 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     decimals: 3,
   },
   {
+    symbol: 'LTCUSDT',
+    baseAsset: 'LTC',
+    quoteAsset: 'USDT',
+    name: 'Litecoin',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    dzengiTradeSpot: 'LTC/USD',
+    dzengiTradeLeverage: 'LTC/USD_LEVERAGE',
+    coinbaseProduct: 'LTC-USD',
+    krakenPair: 'LTCUSD',
+    seedPrice: 84.5,
+    decimals: 2,
+  },
+  {
+    symbol: 'BCHUSDT',
+    baseAsset: 'BCH',
+    quoteAsset: 'USDT',
+    name: 'Bitcoin Cash',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    dzengiTradeSpot: 'BCH/USD',
+    dzengiTradeLeverage: 'BCH/USD_LEVERAGE',
+    coinbaseProduct: 'BCH-USD',
+    krakenPair: 'BCHUSD',
+    seedPrice: 365,
+    decimals: 2,
+  },
+  {
+    symbol: 'SHIBUSDT',
+    baseAsset: 'SHIB',
+    quoteAsset: 'USDT',
+    name: 'Shiba Inu',
+    category: 'crypto',
+    sourceExchange: 'binance',
+    dzengiTradeSpot: 'SHIB/USD',
+    dzengiTradeLeverage: 'SHIB/USD_LEVERAGE',
+    coinbaseProduct: 'SHIB-USD',
+    krakenPair: 'SHIBUSD',
+    seedPrice: 0.000014,
+    decimals: 8,
+  },
+  {
     symbol: 'GOLD',
     baseAsset: 'GOLD',
     quoteAsset: 'USD',
@@ -224,6 +275,34 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     coinbaseProduct: '',
     krakenPair: '',
     seedPrice: 42.2,
+    decimals: 3,
+  },
+  {
+    symbol: 'OIL',
+    baseAsset: 'OIL',
+    quoteAsset: 'USD',
+    name: 'Crude Oil WTI',
+    category: 'commodity',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'Oil - Crude.',
+    dzengiTradeLeverage: 'Oil - Crude.',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 82.5,
+    decimals: 2,
+  },
+  {
+    symbol: 'NATGAS',
+    baseAsset: 'GAS',
+    quoteAsset: 'USD',
+    name: 'Natural Gas',
+    category: 'commodity',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'Natural Gas.',
+    dzengiTradeLeverage: 'Natural Gas.',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 2.8,
     decimals: 3,
   },
   {
@@ -255,6 +334,35 @@ export const CRYPTO_ASSETS: CryptoAssetInfo[] = [
     krakenPair: '',
     seedPrice: 27200,
     decimals: 2,
+  },
+  {
+    symbol: 'US30',
+    baseAsset: 'US30',
+    quoteAsset: 'USD',
+    name: 'Dow Jones 30',
+    category: 'index',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'US30',
+    dzengiTradeSpot: 'US30',
+    dzengiTradeLeverage: 'US30.',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 51090,
+    decimals: 1,
+  },
+  {
+    symbol: 'EURUSD',
+    baseAsset: 'EUR',
+    quoteAsset: 'USD',
+    name: 'Euro / US Dollar',
+    category: 'forex',
+    sourceExchange: 'dzengi',
+    dzengiSymbol: 'EUR/USD_LEVERAGE',
+    dzengiTradeLeverage: 'EUR/USD_LEVERAGE',
+    coinbaseProduct: '',
+    krakenPair: '',
+    seedPrice: 1.084,
+    decimals: 5,
   },
 ];
 
