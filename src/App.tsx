@@ -66,6 +66,7 @@ import { RightControlPanel } from './components/RightControlPanel';
 import { LogIn, LogOut, RefreshCw, Wallet } from 'lucide-react';
 
 const SYNC_INTERVAL_MS = 10000;
+const BACKGROUND_SYNC_INTERVAL_MS = 45000;
 const TREND_4H_INTERVAL_MS = 45 * 60 * 1000;
 const STORAGE_KEY_TG = 'quantbtc_telegram_config_v1';
 const STORAGE_KEY_STRATEGY = 'quantbtc_rsibb_strategy_v2';
@@ -207,6 +208,7 @@ export default function App() {
   const sentSignalIdsRef = useRef<Set<string>>(new Set());
   const [sentSignalIds, setSentSignalIds] = useState<string[]>([]);
   const [hasServerBackend, setHasServerBackend] = useState<boolean>(true);
+  const lastBackgroundSyncRef = useRef<{ key: string; at: number }>({ key: '', at: 0 });
 
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
@@ -929,11 +931,12 @@ export default function App() {
       ? activeIndicators[activeIndicators.length - 1]
       : null;
 
-  // Синхронизация активной монеты + фоновый опрос всех остальных криптовалют
+  // Синхронизация активной монеты + фоновый опрос всех остальных криптовалют (до 1000 30m свечей для полной истории ~21 день)
   const syncAllMarkets = useCallback(async () => {
     try {
+      const activeLimit = timeframe === '30m' ? 1000 : 280;
       const [activeMarket, liveSpot] = await Promise.all([
-        fetchHistoricalCandles(exchange, timeframe, 220, symbol),
+        fetchHistoricalCandles(exchange, timeframe, activeLimit, symbol),
         fetchLatestSpotPrice(symbol),
       ]);
 
@@ -951,6 +954,12 @@ export default function App() {
         ...prev,
         [symbol]: fetchedActive,
       }));
+      if (timeframe === '30m') {
+        setCandles30mBySymbol((prev) => ({
+          ...prev,
+          [symbol]: fetchedActive,
+        }));
+      }
 
       const lastC = fetchedActive[fetchedActive.length - 1];
       const prev24C =
@@ -970,13 +979,23 @@ export default function App() {
         });
       }
 
+      const bgKey = `${exchange}:${timeframe}`;
+      const now = Date.now();
+      if (
+        lastBackgroundSyncRef.current.key === bgKey &&
+        now - lastBackgroundSyncRef.current.at < BACKGROUND_SYNC_INTERVAL_MS
+      ) {
+        return;
+      }
+      lastBackgroundSyncRef.current = { key: bgKey, at: now };
+
       const otherAssets = CRYPTO_ASSETS.filter((a) => a.symbol !== symbol);
       const otherResults = await Promise.all(
         otherAssets.map(async (asset) => {
           const data = await fetchHistoricalCandles(
             exchange,
             timeframe,
-            220,
+            activeLimit,
             asset.symbol
           );
           return { sym: asset.symbol, candles: data.candles };
@@ -1000,13 +1019,13 @@ export default function App() {
           return next;
         });
       } else {
-        // Если на графике выбран другой таймфрейм, подгружаем 30m свечи для точной 30-минутной статистики
+        // Если на графике выбран другой таймфрейм, подгружаем до 1000 30m свечей для полной 30-минутной статистики
         const results30m = await Promise.all(
           CRYPTO_ASSETS.map(async (asset) => {
             const data30 = await fetchHistoricalCandles(
               exchange,
               '30m',
-              220,
+              1000,
               asset.symbol
             );
             return { sym: asset.symbol, candles: data30.candles };
@@ -1031,12 +1050,12 @@ export default function App() {
     return () => clearInterval(timer);
   }, [syncAllMarkets]);
 
-  // Фоновая загрузка 4h свечей раз в 45 минут для фильтра глобального тренда EMA 200
+  // Фоновая загрузка 4h свечей раз в 45 минут для фильтра глобального тренда EMA 200 (400 свечей = полный прогрев на весь ~21-дневный диапазон 30м)
   const sync4hTrendCandles = useCallback(async () => {
     try {
       const results4h = await Promise.all(
         CRYPTO_ASSETS.map(async (asset) => {
-          const data4h = await fetchHistoricalCandles(exchange, '4h', 250, asset.symbol);
+          const data4h = await fetchHistoricalCandles(exchange, '4h', 400, asset.symbol);
           return { sym: asset.symbol, candles: data4h.candles };
         })
       );

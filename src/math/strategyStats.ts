@@ -13,7 +13,9 @@ import {
   getAssetPairLabel,
   Indicators,
   KeaConfig,
+  MonthlyStrategyStatsRow,
   RsiBbStrategyConfig,
+  StatsPeriodFilter,
   StrategyId,
   StrategyPairStats,
   TimeframeId,
@@ -31,7 +33,8 @@ function buildPairStatsSummary(
   symbol: CryptoSymbol,
   strategyId: StrategyId,
   timeframe: TimeframeId,
-  trades: CompletedTradeRecord[]
+  trades: CompletedTradeRecord[],
+  periodRange?: { startTs?: number; endTs?: number; strictRange?: boolean }
 ): StrategyPairStats {
   const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
   const strategyTitle =
@@ -63,6 +66,20 @@ function buildPairStatsSummary(
   const worstTradePercent =
     totalTrades > 0 ? Math.min(...trades.map((t) => t.pnlPercent)) : 0;
 
+  let periodStartTimestamp = periodRange?.startTs;
+  let periodEndTimestamp = periodRange?.endTs;
+  if (trades.length > 0 && !periodRange?.strictRange) {
+    for (const t of trades) {
+      const sTs = t.entryTimestamp || t.exitTimestamp;
+      if (sTs > 0 && (periodStartTimestamp === undefined || sTs < periodStartTimestamp)) {
+        periodStartTimestamp = sTs;
+      }
+      if (t.exitTimestamp > 0 && (periodEndTimestamp === undefined || t.exitTimestamp > periodEndTimestamp)) {
+        periodEndTimestamp = t.exitTimestamp;
+      }
+    }
+  }
+
   return {
     symbol,
     baseAsset: asset.baseAsset,
@@ -80,8 +97,112 @@ function buildPairStatsSummary(
     profitFactor,
     bestTradePercent,
     worstTradePercent,
+    periodStartTimestamp,
+    periodEndTimestamp,
     trades: [...trades].reverse(), // Новые сделки сверху
   };
+}
+
+export function formatStatsPeriodLabel(startTs?: number, endTs?: number): string {
+  if (!startTs || !endTs || endTs < startTs) return '';
+  const fmt = (ts: number) =>
+    new Date(ts).toLocaleDateString('ru-RU', {
+      day: '2-digit',
+      month: '2-digit',
+    });
+  const sDate = new Date(startTs);
+  const eDate = new Date(endTs);
+  const sMid = new Date(sDate.getFullYear(), sDate.getMonth(), sDate.getDate()).getTime();
+  const eMid = new Date(eDate.getFullYear(), eDate.getMonth(), eDate.getDate()).getTime();
+  const days = Math.max(1, Math.round((eMid - sMid) / (24 * 60 * 60 * 1000)) + 1);
+  return `${fmt(startTs)} – ${fmt(endTs)} (${days} дн.)`;
+}
+
+export function filterPairStatsByPeriod(
+  stats: StrategyPairStats,
+  filter: StatsPeriodFilter,
+  nowMs: number = Date.now()
+): StrategyPairStats {
+  if (filter === 'all') {
+    return stats;
+  }
+
+  const nowDate = new Date(nowMs);
+  let rangeStart = 0;
+  let rangeEnd = nowMs;
+
+  if (filter === '7d') {
+    rangeStart = nowMs - 7 * 24 * 60 * 60 * 1000;
+  } else if (filter === 'current_month') {
+    rangeStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1, 0, 0, 0, 0).getTime();
+  } else if (filter === 'prev_month') {
+    rangeStart = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1, 0, 0, 0, 0).getTime();
+    rangeEnd = new Date(nowDate.getFullYear(), nowDate.getMonth(), 0, 23, 59, 59, 999).getTime();
+  }
+
+  const availableStart = stats.periodStartTimestamp ?? 0;
+  const availableEnd = stats.periodEndTimestamp ?? nowMs;
+  const effectiveStart = availableStart > 0 ? Math.max(rangeStart, availableStart) : rangeStart;
+  const effectiveEnd = Math.min(rangeEnd, availableEnd);
+
+  const filteredAsc = stats.trades
+    .filter((t) => t.exitTimestamp >= rangeStart && t.exitTimestamp <= rangeEnd)
+    .slice()
+    .sort((a, b) => a.exitTimestamp - b.exitTimestamp);
+
+  return buildPairStatsSummary(stats.symbol, stats.strategyId, stats.timeframe, filteredAsc, {
+    startTs: effectiveStart <= effectiveEnd ? effectiveStart : rangeStart,
+    endTs: effectiveStart <= effectiveEnd ? effectiveEnd : rangeEnd,
+    strictRange: true,
+  });
+}
+
+export function groupPairStatsByMonth(stats: StrategyPairStats): MonthlyStrategyStatsRow[] {
+  if (!stats.trades || stats.trades.length === 0) {
+    return [];
+  }
+
+  const buckets = new Map<
+    string,
+    { label: string; trades: CompletedTradeRecord[]; monthStart: number; monthEnd: number }
+  >();
+
+  for (const t of stats.trades) {
+    const d = new Date(t.exitTimestamp);
+    const year = d.getFullYear();
+    const monthIdx = d.getMonth();
+    const monthKey = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
+    let entry = buckets.get(monthKey);
+    if (!entry) {
+      const rawLabel = d.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+      const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
+      const monthStart = new Date(year, monthIdx, 1, 0, 0, 0, 0).getTime();
+      const monthEnd = new Date(year, monthIdx + 1, 0, 23, 59, 59, 999).getTime();
+      entry = { label, trades: [], monthStart, monthEnd };
+      buckets.set(monthKey, entry);
+    }
+    entry.trades.push(t);
+  }
+
+  const availStart = stats.periodStartTimestamp ?? 0;
+  const availEnd = stats.periodEndTimestamp ?? Date.now();
+
+  return Array.from(buckets.entries())
+    .sort(([a], [b]) => b.localeCompare(a))
+    .map(([monthKey, b]) => {
+      const sortedAsc = [...b.trades].sort((x, y) => x.exitTimestamp - y.exitTimestamp);
+      const effStart = availStart > 0 ? Math.max(b.monthStart, availStart) : b.monthStart;
+      const effEnd = Math.min(b.monthEnd, availEnd);
+      return {
+        monthKey,
+        monthLabel: b.label,
+        stats: buildPairStatsSummary(stats.symbol, stats.strategyId, stats.timeframe, sortedAsc, {
+          startTs: effStart <= effEnd ? effStart : b.monthStart,
+          endTs: effStart <= effEnd ? effEnd : b.monthEnd,
+          strictRange: true,
+        }),
+      };
+    });
 }
 
 /**
@@ -113,11 +234,24 @@ export function mergeDbAndLive30mStats(
     (a, b) => a.exitTimestamp - b.exitTimestamp
   );
 
+  const mergedStart = Math.min(
+    dbStats.periodStartTimestamp || liveStats.periodStartTimestamp || Infinity,
+    liveStats.periodStartTimestamp || Infinity
+  );
+  const mergedEnd = Math.max(
+    dbStats.periodEndTimestamp || 0,
+    liveStats.periodEndTimestamp || 0
+  );
+
   return buildPairStatsSummary(
     liveStats.symbol,
     liveStats.strategyId,
     liveStats.timeframe,
-    combinedChronological
+    combinedChronological,
+    {
+      startTs: isFinite(mergedStart) ? mergedStart : undefined,
+      endTs: mergedEnd > 0 ? mergedEnd : undefined,
+    }
   );
 }
 
@@ -321,7 +455,10 @@ export function evaluateRsiBbStats30m(
     );
   }
 
-  return buildPairStatsSummary(symbol, 'rsi_bb', timeframe, trades);
+  return buildPairStatsSummary(symbol, 'rsi_bb', timeframe, trades, {
+    startTs: candles[0]?.timestamp,
+    endTs: candles[candles.length - 1]?.timestamp,
+  });
 }
 
 /**
@@ -359,17 +496,20 @@ export function evaluateBjBotStats30m(
   let position: 0 | 1 | -1 = 0;
   let entryPrice = 0;
   let entryTimestamp = 0;
+  let lookForExit = false;
   let tradeStopPrice = 0;
   let tradeTargetPrice = 0;
+  let trailingStop = 0;
+  let tradeExitTriggerPrice = 0;
 
-  for (let i = warmup; i < candles.length; i++) {
+  for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
     const ind = indicators[i];
     const ma1 = ma1Series[i];
     const ma2 = ma2Series[i];
     const prevMa1 = i > 0 ? ma1Series[i - 1] : ma1;
     const prevMa2 = i > 0 ? ma2Series[i - 1] : ma2;
-    const atr = isNaN(atrSeries[i]) ? c.close * 0.012 : atrSeries[i];
+    const atr = isNaN(atrSeries[i]) ? c.close * 0.015 : atrSeries[i];
 
     let lowestLow = c.low;
     let highestHigh = c.high;
@@ -379,10 +519,11 @@ export function evaluateBjBotStats30m(
       if (candles[j].high > highestHigh) highestHigh = candles[j].high;
     }
 
-    // 1. Проверяем закрытие открытой сделки по Stop Loss или Take Profit
+    // 1. Проверяем закрытие открытой сделки по Stop Loss или Take Profit (строго как в computeBjBotSeries)
     if (position === 1) {
-      if (c.low <= tradeStopPrice) {
-        const exitPrice = tradeStopPrice;
+      const activeStop = config.trailStop ? trailingStop : tradeStopPrice;
+      if (c.low <= activeStop) {
+        const exitPrice = activeStop;
         const pnlPercent = ((exitPrice - entryPrice) / entryPrice) * 100;
         trades.push({
           id: `bj-${symbol}-${entryTimestamp}`,
@@ -394,14 +535,15 @@ export function evaluateBjBotStats30m(
           exitTimestamp: c.timestamp,
           entryPrice,
           exitPrice,
-          stopPrice: tradeStopPrice,
+          stopPrice: activeStop,
           targetPrice: tradeTargetPrice,
           pnlPercent,
           isWin: pnlPercent > 0,
           exitReason: 'SL',
         });
         position = 0;
-      } else if (!isNaN(tradeTargetPrice) && c.high >= tradeTargetPrice) {
+        lookForExit = false;
+      } else if (config.useLimit && !isNaN(tradeTargetPrice) && c.high >= tradeTargetPrice) {
         const exitPrice = tradeTargetPrice;
         const pnlPercent = ((exitPrice - entryPrice) / entryPrice) * 100;
         trades.push({
@@ -414,17 +556,19 @@ export function evaluateBjBotStats30m(
           exitTimestamp: c.timestamp,
           entryPrice,
           exitPrice,
-          stopPrice: tradeStopPrice,
+          stopPrice: activeStop,
           targetPrice: tradeTargetPrice,
           pnlPercent,
           isWin: pnlPercent > 0,
           exitReason: 'TP',
         });
         position = 0;
+        lookForExit = false;
       }
     } else if (position === -1) {
-      if (c.high >= tradeStopPrice) {
-        const exitPrice = tradeStopPrice;
+      const activeStop = config.trailStop ? trailingStop : tradeStopPrice;
+      if (c.high >= activeStop) {
+        const exitPrice = activeStop;
         const pnlPercent = ((entryPrice - exitPrice) / entryPrice) * 100;
         trades.push({
           id: `bj-${symbol}-${entryTimestamp}`,
@@ -436,14 +580,15 @@ export function evaluateBjBotStats30m(
           exitTimestamp: c.timestamp,
           entryPrice,
           exitPrice,
-          stopPrice: tradeStopPrice,
+          stopPrice: activeStop,
           targetPrice: tradeTargetPrice,
           pnlPercent,
           isWin: pnlPercent > 0,
           exitReason: 'SL',
         });
         position = 0;
-      } else if (!isNaN(tradeTargetPrice) && c.low <= tradeTargetPrice) {
+        lookForExit = false;
+      } else if (config.useLimit && !isNaN(tradeTargetPrice) && c.low <= tradeTargetPrice) {
         const exitPrice = tradeTargetPrice;
         const pnlPercent = ((entryPrice - exitPrice) / entryPrice) * 100;
         trades.push({
@@ -456,19 +601,43 @@ export function evaluateBjBotStats30m(
           exitTimestamp: c.timestamp,
           entryPrice,
           exitPrice,
-          stopPrice: tradeStopPrice,
+          stopPrice: activeStop,
           targetPrice: tradeTargetPrice,
           pnlPercent,
           isWin: pnlPercent > 0,
           exitReason: 'TP',
         });
         position = 0;
+        lookForExit = false;
       }
     }
 
-    // 2. Пересечения MA1 × MA2 с анти-флэт фильтром (bbWidth) и 4h трендом
-    const ma1CrossUp2 = prevMa1 <= prevMa2 && ma1 > ma2;
-    const ma1CrossDn2 = prevMa1 >= prevMa2 && ma1 < ma2;
+    // 2. Обновление trailing stop (если включен)
+    if (position === 1 && config.trailStop && lookForExit && i > 0) {
+      const trailSrcLong =
+        config.trailSource === 'Close'
+          ? candles[i - 1].close
+          : config.trailSource === 'Open'
+          ? candles[i - 1].open
+          : lowestLow;
+      const trail = trailSrcLong - atr * config.trailStopSize;
+      if (trail > trailingStop) trailingStop = trail;
+    }
+
+    if (position === -1 && config.trailStop && lookForExit && i > 0) {
+      const trailSrcShort =
+        config.trailSource === 'Close'
+          ? candles[i - 1].close
+          : config.trailSource === 'Open'
+          ? candles[i - 1].open
+          : highestHigh;
+      const trail = trailSrcShort + atr * config.trailStopSize;
+      if (trail < trailingStop) trailingStop = trail;
+    }
+
+    // 3. Пересечения MA1 × MA2 с анти-флэт фильтром (bbWidth) и 4h трендом
+    const ma1CrossUp2 = i >= warmup && prevMa1 <= prevMa2 && ma1 > ma2;
+    const ma1CrossDn2 = i >= warmup && prevMa1 >= prevMa2 && ma1 < ma2;
 
     const bbWidth = ind ? ind.bbWidth : 3.5;
     const isFlatSqueeze = useFlatFilter && bbWidth < minBbWidth;
@@ -478,12 +647,20 @@ export function evaluateBjBotStats30m(
 
     const longStop = lowestLow - atr * config.riskM;
     const shortStop = highestHigh + atr * config.riskM;
-    const longRisk = Math.max(c.close * 0.002, c.close - longStop);
-    const shortRisk = Math.max(c.close * 0.002, shortStop - c.close);
+    const longRisk = Math.max(c.close * 0.001, c.close - longStop);
+    const shortRisk = Math.max(c.close * 0.001, shortStop - c.close);
     const longLimit = c.close + config.rnr * longRisk;
     const shortLimit = c.close - config.rnr * shortRisk;
+    const longLimitDist = c.close - longLimit;
+    const shortLimitDist = shortLimit - c.close;
 
-    if (ma1CrossDn2 && config.shortTrades) {
+    if (
+      ma1CrossDn2 &&
+      !isFlatSqueeze &&
+      allowShort &&
+      (position === 0 || (position === 1 && config.flip)) &&
+      config.shortTrades
+    ) {
       if (position === 1) {
         const exitPrice = c.close;
         const pnlPercent = ((exitPrice - entryPrice) / entryPrice) * 100;
@@ -497,22 +674,28 @@ export function evaluateBjBotStats30m(
           exitTimestamp: c.timestamp,
           entryPrice,
           exitPrice,
-          stopPrice: tradeStopPrice,
+          stopPrice: config.trailStop ? trailingStop : tradeStopPrice,
           targetPrice: tradeTargetPrice,
           pnlPercent,
           isWin: pnlPercent > 0,
           exitReason: 'SIGNAL',
         });
-        position = 0;
       }
-      if (position === 0 && !isFlatSqueeze && allowShort) {
-        position = -1;
-        entryPrice = c.close;
-        entryTimestamp = c.timestamp;
-        tradeStopPrice = shortStop;
-        tradeTargetPrice = config.useLimit ? shortLimit : c.close - shortRisk;
-      }
-    } else if (ma1CrossUp2 && config.longTrades) {
+      position = -1;
+      entryPrice = c.close;
+      entryTimestamp = c.timestamp;
+      tradeStopPrice = shortStop;
+      tradeTargetPrice = config.useLimit ? shortLimit : NaN;
+      tradeExitTriggerPrice = c.close + shortLimitDist * config.rrExit;
+      lookForExit = false;
+      trailingStop = tradeStopPrice;
+    } else if (
+      ma1CrossUp2 &&
+      !isFlatSqueeze &&
+      allowLong &&
+      (position === 0 || (position === -1 && config.flip)) &&
+      config.longTrades
+    ) {
       if (position === -1) {
         const exitPrice = c.close;
         const pnlPercent = ((entryPrice - exitPrice) / entryPrice) * 100;
@@ -526,25 +709,44 @@ export function evaluateBjBotStats30m(
           exitTimestamp: c.timestamp,
           entryPrice,
           exitPrice,
-          stopPrice: tradeStopPrice,
+          stopPrice: config.trailStop ? trailingStop : tradeStopPrice,
           targetPrice: tradeTargetPrice,
           pnlPercent,
           isWin: pnlPercent > 0,
           exitReason: 'SIGNAL',
         });
-        position = 0;
       }
-      if (position === 0 && !isFlatSqueeze && allowLong) {
-        position = 1;
-        entryPrice = c.close;
-        entryTimestamp = c.timestamp;
-        tradeStopPrice = longStop;
-        tradeTargetPrice = config.useLimit ? longLimit : c.close + longRisk;
-      }
+      position = 1;
+      entryPrice = c.close;
+      entryTimestamp = c.timestamp;
+      tradeStopPrice = longStop;
+      tradeTargetPrice = config.useLimit ? longLimit : NaN;
+      tradeExitTriggerPrice = c.close - longLimitDist * config.rrExit;
+      lookForExit = false;
+      trailingStop = tradeStopPrice;
+    }
+
+    if (
+      position === 1 &&
+      ((config.rrExit !== 0.0 && c.high >= tradeExitTriggerPrice && config.trailStop) ||
+        (config.rrExit === 0.0 && config.trailStop))
+    ) {
+      lookForExit = true;
+    }
+
+    if (
+      position === -1 &&
+      ((config.rrExit !== 0.0 && c.low <= tradeExitTriggerPrice && config.trailStop) ||
+        (config.rrExit === 0.0 && config.trailStop))
+    ) {
+      lookForExit = true;
     }
   }
 
-  return buildPairStatsSummary(symbol, 'bj_bot', timeframe, trades);
+  return buildPairStatsSummary(symbol, 'bj_bot', timeframe, trades, {
+    startTs: candles[0]?.timestamp,
+    endTs: candles[candles.length - 1]?.timestamp,
+  });
 }
 
 /**
@@ -569,7 +771,10 @@ export function evaluateKeaAlphaStats30m(
     symbol,
     { trend4hTimeline }
   );
-  return buildPairStatsSummary(symbol, 'kea_alpha', timeframe, sim.trades);
+  return buildPairStatsSummary(symbol, 'kea_alpha', timeframe, sim.trades, {
+    startTs: candles[0]?.timestamp,
+    endTs: candles[candles.length - 1]?.timestamp,
+  });
 }
 
 /**
@@ -647,12 +852,14 @@ export function formatTelegramStrategyStatsReport(stats: StrategyPairStats): str
     )}%</b> · ${reasonLabel})`;
   });
 
+  const periodLabel = formatStatsPeriodLabel(stats.periodStartTimestamp, stats.periodEndTimestamp);
+
   return [
     `📊 <b>СТАТИСТИКА УСПЕШНОСТИ СДЕЛОК (30 МИН)</b>`,
     ``,
     `🪙 <b>Актив:</b> ${getAssetPairLabel(stats.symbol)} (${stats.coinName})`,
     `⚙️ <b>Стратегия:</b> ${stats.strategyTitle}`,
-    `⏱ <b>Интервал:</b> ${stats.timeframe}`,
+    `⏱ <b>Интервал:</b> ${stats.timeframe}${periodLabel ? ` · 📅 <b>Период:</b> ${periodLabel}` : ''}`,
     ``,
     `${winEmoji} <b>Успешность (Win Rate):</b> <b>${stats.winRate.toFixed(1)}%</b>`,
     `📈 <b>Всего сделок:</b> ${stats.totalTrades} (✅ Успешных: <b>${stats.winningTrades}</b> | ❌ Убыточных: <b>${stats.losingTrades}</b>)`,
@@ -682,9 +889,14 @@ export function formatTelegramBothStrategiesReport(
     if (Math.abs(b.winRate - a.winRate) > 0.5) return b.winRate - a.winRate;
     return b.totalPnlPercent - a.totalPnlPercent;
   })[0];
+  const periodLabel = formatStatsPeriodLabel(
+    bjStats.periodStartTimestamp || rsiStats.periodStartTimestamp,
+    bjStats.periodEndTimestamp || rsiStats.periodEndTimestamp
+  );
 
   const lines = [
     `⚖️ <b>СРАВНЕНИЕ СТРАТЕГИЙ — ${getAssetPairLabel(rsiStats.symbol)} (30 МИН)</b>`,
+    ...(periodLabel ? [`📅 <b>Период расчета:</b> ${periodLabel}`] : []),
     ``,
     `1️⃣ <b>RSI + Полосы Боллинджера:</b>`,
     `• Win Rate: <b>${rsiStats.winRate.toFixed(1)}%</b> (${rsiStats.winningTrades}W / ${rsiStats.losingTrades}L из ${rsiStats.totalTrades})`,
@@ -713,11 +925,13 @@ export function formatTelegramBothStrategiesReport(
 }
 
 /**
- * Сводка успешности по всем 8 валютам на интервале 30m для Telegram
+ * Сводка успешности по всем валютам на интервале 30m для Telegram
  */
 export function formatTelegramAllCoinsSummary(
   rows: { rsi: StrategyPairStats; bj: StrategyPairStats; kea?: StrategyPairStats }[]
 ): string {
+  const ref = rows[0]?.bj || rows[0]?.rsi;
+  const periodLabel = formatStatsPeriodLabel(ref?.periodStartTimestamp, ref?.periodEndTimestamp);
   const lines = rows.map(({ rsi, bj, kea }) => {
     const rPnl = `${rsi.totalPnlPercent >= 0 ? '+' : ''}${rsi.totalPnlPercent.toFixed(1)}%`;
     const bPnl = `${bj.totalPnlPercent >= 0 ? '+' : ''}${bj.totalPnlPercent.toFixed(1)}%`;
@@ -729,6 +943,7 @@ export function formatTelegramAllCoinsSummary(
 
   return [
     `📋 <b>СВОДКА УСПЕШНОСТИ ПО ВСЕМ АКТИВАМ (30 МИН)</b>`,
+    ...(periodLabel ? [`📅 <i>Период: ${periodLabel}</i>`] : []),
     ``,
     ...lines,
     ``,

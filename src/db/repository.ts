@@ -84,6 +84,18 @@ function summarizeTradeRows(
   const worstTradePercent =
     totalTrades > 0 ? Math.min(...mappedTrades.map((t) => t.pnlPercent)) : 0;
 
+  let periodStartTimestamp: number | undefined;
+  let periodEndTimestamp: number | undefined;
+  for (const t of mappedTrades) {
+    const sTs = t.entryTimestamp || t.exitTimestamp;
+    if (sTs > 0 && (periodStartTimestamp === undefined || sTs < periodStartTimestamp)) {
+      periodStartTimestamp = sTs;
+    }
+    if (t.exitTimestamp > 0 && (periodEndTimestamp === undefined || t.exitTimestamp > periodEndTimestamp)) {
+      periodEndTimestamp = t.exitTimestamp;
+    }
+  }
+
   return {
     symbol,
     baseAsset: asset.baseAsset,
@@ -101,6 +113,8 @@ function summarizeTradeRows(
     profitFactor,
     bestTradePercent,
     worstTradePercent,
+    periodStartTimestamp,
+    periodEndTimestamp,
     trades: mappedTrades.slice(0, 150),
   };
 }

@@ -232,7 +232,7 @@ async function getCached4hTrend(
   }
 
   try {
-    const market4h = await fetchHistoricalCandles(exchange, '4h', 250, symbol);
+    const market4h = await fetchHistoricalCandles(exchange, '4h', 400, symbol);
     const timeline = build4hTrendTimeline(symbol, market4h.candles);
     const latest =
       timeline.length > 0
@@ -398,7 +398,7 @@ async function sync30mTradesToPostgres(): Promise<void> {
     for (const asset of CRYPTO_ASSETS) {
       try {
         const [market30m, trend4h] = await Promise.all([
-          fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
+          fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
           getCached4hTrend(asset.symbol, exchange),
         ]);
         const candles = market30m.candles;
@@ -472,7 +472,7 @@ async function computeReconciledPairStats30m(
   dbEntry?: Symbol30mStatsBundle
 ): Promise<Symbol30mStatsBundle> {
   const [market30m, trend4h] = await Promise.all([
-    fetchHistoricalCandles(botState.exchange, '30m', 220, symbol),
+    fetchHistoricalCandles(botState.exchange, '30m', 1000, symbol),
     getCached4hTrend(symbol, botState.exchange),
   ]);
   const candles = market30m.candles;
@@ -1457,7 +1457,7 @@ async function startServer() {
     }
   });
 
-  // Накопленная статистика успешности сделок за 30 мин (из кэша БД в памяти + свежие 220 свечей Binance)
+  // Накопленная статистика успешности сделок за 30 мин (из кэша БД в памяти + свежие 1000 свечей)
   app.get('/api/stats/30m', requireAuth, async (_req: AuthRequest, res) => {
     try {
       const stats = await getCachedAll30mStats();

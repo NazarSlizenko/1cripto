@@ -20,6 +20,7 @@ import {
   Indicators,
   KeaConfig,
   RsiBbStrategyConfig,
+  StatsPeriodFilter,
   StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
@@ -27,6 +28,11 @@ import {
   TimeframeId,
   Trend4hInfo,
 } from '../types/crypto';
+import {
+  filterPairStatsByPeriod,
+  formatStatsPeriodLabel,
+  groupPairStatsByMonth,
+} from '../math/strategyStats';
 import { DzengiTradePanel } from './DzengiTradePanel';
 import {
   Send,
@@ -204,7 +210,8 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   const [selectedStatsStrategy, setSelectedStatsStrategy] = useState<
     'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
   >('rsi_bb');
-  const [statsSubView, setStatsSubView] = useState<'all_coins' | 'trades'>('all_coins');
+  const [statsPeriod, setStatsPeriod] = useState<StatsPeriodFilter>('all');
+  const [statsSubView, setStatsSubView] = useState<'all_coins' | 'trades' | 'monthly'>('all_coins');
 
   const assetInfo = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
   const isPositive24h = changePercent24h >= 0;
@@ -217,13 +224,66 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
 
   const latest50Signals = allSignals.slice(0, 50);
 
-  const activePairStats = stats30mBySymbol[symbol];
+  const nowDate = new Date();
+  const currentMonthShort = nowDate.toLocaleDateString('ru-RU', { month: 'short' }).replace('.', '');
+  const prevMonthShort = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1)
+    .toLocaleDateString('ru-RU', { month: 'short' })
+    .replace('.', '');
+
+  const rawActivePairStats = stats30mBySymbol[symbol];
+  const activePairStats = rawActivePairStats
+    ? {
+        rsi_bb: filterPairStatsByPeriod(rawActivePairStats.rsi_bb, statsPeriod),
+        bj_bot: filterPairStatsByPeriod(rawActivePairStats.bj_bot, statsPeriod),
+        kea_alpha: rawActivePairStats.kea_alpha
+          ? filterPairStatsByPeriod(rawActivePairStats.kea_alpha, statsPeriod)
+          : undefined,
+      }
+    : undefined;
   const currentSingleStats: StrategyPairStats | undefined =
     selectedStatsStrategy === 'bj_bot'
       ? activePairStats?.bj_bot
       : selectedStatsStrategy === 'kea_alpha'
       ? activePairStats?.kea_alpha
       : activePairStats?.rsi_bb;
+  const rawSingleStats: StrategyPairStats | undefined =
+    selectedStatsStrategy === 'bj_bot'
+      ? rawActivePairStats?.bj_bot
+      : selectedStatsStrategy === 'kea_alpha'
+      ? rawActivePairStats?.kea_alpha
+      : rawActivePairStats?.rsi_bb;
+  const activePeriodLabel = formatStatsPeriodLabel(
+    currentSingleStats?.periodStartTimestamp ?? activePairStats?.bj_bot.periodStartTimestamp,
+    currentSingleStats?.periodEndTimestamp ?? activePairStats?.bj_bot.periodEndTimestamp
+  );
+  const monthlyBreakdown = rawSingleStats ? groupPairStatsByMonth(rawSingleStats) : [];
+  const monthlyBothMap = (() => {
+    if (!rawActivePairStats || selectedStatsStrategy !== 'both') return [];
+    const rsiM = groupPairStatsByMonth(rawActivePairStats.rsi_bb);
+    const bjM = groupPairStatsByMonth(rawActivePairStats.bj_bot);
+    const keaM = rawActivePairStats.kea_alpha
+      ? groupPairStatsByMonth(rawActivePairStats.kea_alpha)
+      : [];
+    const keys = Array.from(
+      new Set([
+        ...rsiM.map((m) => m.monthKey),
+        ...bjM.map((m) => m.monthKey),
+        ...keaM.map((m) => m.monthKey),
+      ])
+    ).sort((a, b) => b.localeCompare(a));
+    return keys.map((key) => {
+      const rRow = rsiM.find((m) => m.monthKey === key);
+      const bRow = bjM.find((m) => m.monthKey === key);
+      const kRow = keaM.find((m) => m.monthKey === key);
+      return {
+        monthKey: key,
+        monthLabel: rRow?.monthLabel || bRow?.monthLabel || kRow?.monthLabel || key,
+        rsi: rRow?.stats,
+        bj: bRow?.stats,
+        kea: kRow?.stats,
+      };
+    });
+  })();
 
   return (
     <div className="flex flex-col gap-4">
@@ -920,7 +980,40 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               </div>
             </div>
 
-            {/* 3. KPI карточка */}
+            {/* 3. Период расчета */}
+            <div>
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-400 mb-1.5">
+                <span>3. Период</span>
+                {activePeriodLabel && (
+                  <span className="font-mono text-slate-300">{activePeriodLabel}</span>
+                )}
+              </div>
+              <div className="grid grid-cols-4 gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg">
+                {(
+                  [
+                    { id: 'all', label: 'Всё окно' },
+                    { id: 'current_month', label: currentMonthShort },
+                    { id: 'prev_month', label: prevMonthShort },
+                    { id: '7d', label: '7 дней' },
+                  ] as const
+                ).map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setStatsPeriod(p.id)}
+                    className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium capitalize transition-colors whitespace-nowrap truncate ${
+                      statsPeriod === p.id
+                        ? 'bg-[#222936] text-white font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* 4. KPI карточка */}
             {selectedStatsStrategy !== 'both' && currentSingleStats && (
               <div className="rounded-xl border border-white/[0.07] p-3.5 bg-[#0B0E14] space-y-3">
                 <div className="flex items-baseline justify-between gap-2">
@@ -930,6 +1023,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     </div>
                     <div className="text-[11px] text-slate-400 mt-0.5">
                       Таймфрейм 30м · Сделок: {currentSingleStats.totalTrades}
+                      {activePeriodLabel ? ` · ${activePeriodLabel}` : ''}
                     </div>
                   </div>
                   <div className="text-right font-mono tabular-nums shrink-0">
@@ -995,6 +1089,12 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
             {/* Сравнение всех 3 стратегий */}
             {selectedStatsStrategy === 'both' && activePairStats && (
               <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#0B0E14] overflow-hidden">
+                {activePeriodLabel && (
+                  <div className="px-3 py-1.5 text-[10px] font-mono text-slate-400 flex items-center justify-between bg-white/[0.02]">
+                    <span>Период расчета (30м)</span>
+                    <span className="text-slate-300">{activePeriodLabel}</span>
+                  </div>
+                )}
                 {[
                   activePairStats.rsi_bb,
                   activePairStats.bj_bot,
@@ -1033,8 +1133,8 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               </div>
             )}
 
-            {/* 4. Таблица валют или история сделок */}
-            <div className="flex items-center gap-1 border-b border-white/[0.06] pb-2">
+            {/* 5. Таблица валют, история сделок или разбивка по месяцам */}
+            <div className="flex items-center gap-1 border-b border-white/[0.06] pb-2 overflow-x-auto">
               <button
                 type="button"
                 onClick={() => setStatsSubView('all_coins')}
@@ -1044,7 +1144,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Все активы (30м)
+                Все активы
               </button>
               <button
                 type="button"
@@ -1055,7 +1155,18 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                Сделки {assetInfo.baseAsset} (30м)
+                Сделки {assetInfo.baseAsset}
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatsSubView('monthly')}
+                className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                  statsSubView === 'monthly'
+                    ? 'bg-[#222936] text-white'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                По месяцам
               </button>
             </div>
 
@@ -1071,9 +1182,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                   {CRYPTO_ASSETS.map((a) => {
                     const row = stats30mBySymbol[a.symbol];
                     if (!row) return null;
-                    const r = row.rsi_bb;
-                    const b = row.bj_bot;
-                    const k = row.kea_alpha;
+                    const r = filterPairStatsByPeriod(row.rsi_bb, statsPeriod);
+                    const b = filterPairStatsByPeriod(row.bj_bot, statsPeriod);
+                    const k = row.kea_alpha
+                      ? filterPairStatsByPeriod(row.kea_alpha, statsPeriod)
+                      : undefined;
                     const isSelected = a.symbol === symbol;
 
                     return (
@@ -1096,40 +1209,47 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                           )}
                         </div>
                         <div>
-                          <div className="text-slate-200 font-medium">{r.winRate.toFixed(0)}%</div>
+                          <div className="text-slate-200 font-medium">
+                            {r.totalTrades > 0 ? `${r.winRate.toFixed(0)}%` : '—'}
+                          </div>
                           <div
                             className={`text-[10px] ${
                               r.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           >
-                            {r.totalPnlPercent >= 0 ? '+' : ''}
-                            {r.totalPnlPercent.toFixed(1)}%
+                            {r.totalTrades > 0
+                              ? `${r.totalPnlPercent >= 0 ? '+' : ''}${r.totalPnlPercent.toFixed(1)}%`
+                              : '0 сд.'}
                           </div>
                         </div>
                         <div>
-                          <div className="text-slate-200 font-medium">{b.winRate.toFixed(0)}%</div>
+                          <div className="text-slate-200 font-medium">
+                            {b.totalTrades > 0 ? `${b.winRate.toFixed(0)}%` : '—'}
+                          </div>
                           <div
                             className={`text-[10px] ${
                               b.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           >
-                            {b.totalPnlPercent >= 0 ? '+' : ''}
-                            {b.totalPnlPercent.toFixed(1)}%
+                            {b.totalTrades > 0
+                              ? `${b.totalPnlPercent >= 0 ? '+' : ''}${b.totalPnlPercent.toFixed(1)}%`
+                              : '0 сд.'}
                           </div>
                         </div>
                         <div>
                           {k ? (
                             <>
                               <div className="text-slate-200 font-medium">
-                                {k.winRate.toFixed(0)}%
+                                {k.totalTrades > 0 ? `${k.winRate.toFixed(0)}%` : '—'}
                               </div>
                               <div
                                 className={`text-[10px] ${
                                   k.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                                 }`}
                               >
-                                {k.totalPnlPercent >= 0 ? '+' : ''}
-                                {k.totalPnlPercent.toFixed(1)}%
+                                {k.totalTrades > 0
+                                  ? `${k.totalPnlPercent >= 0 ? '+' : ''}${k.totalPnlPercent.toFixed(1)}%`
+                                  : '0 сд.'}
                               </div>
                             </>
                           ) : (
@@ -1141,14 +1261,111 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                   })}
                 </div>
               </div>
+            ) : statsSubView === 'monthly' ? (
+              <div className="divide-y divide-white/[0.05] rounded-xl border border-white/[0.07] bg-[#0B0E14] max-h-[280px] overflow-y-auto text-xs font-mono tabular-nums">
+                {selectedStatsStrategy === 'both' ? (
+                  monthlyBothMap.length === 0 ? (
+                    <div className="py-8 px-4 text-center font-sans text-xs text-slate-500">
+                      Для {getAssetPairLabel(assetInfo.symbol)} пока нет помесячной статистики.
+                    </div>
+                  ) : (
+                    monthlyBothMap.map((m) => (
+                      <div key={m.monthKey} className="p-3 space-y-2">
+                        <div className="font-sans text-xs font-semibold text-white">
+                          {m.monthLabel}
+                        </div>
+                        <div className="grid grid-cols-3 gap-2 text-[11px]">
+                          {[
+                            { label: 'RSI+BB', st: m.rsi },
+                            { label: 'Bj Bot', st: m.bj },
+                            { label: 'KEA-30m', st: m.kea },
+                          ].map((item) => (
+                            <div
+                              key={item.label}
+                              className="rounded-lg bg-white/[0.03] px-2 py-1.5"
+                            >
+                              <div className="text-[10px] font-sans text-slate-400">
+                                {item.label}
+                              </div>
+                              {item.st && item.st.totalTrades > 0 ? (
+                                <>
+                                  <div className="font-semibold text-slate-100 mt-0.5">
+                                    {item.st.winRate.toFixed(0)}% ({item.st.winningTrades}W/
+                                    {item.st.losingTrades}L)
+                                  </div>
+                                  <div
+                                    className={`text-[10px] ${
+                                      item.st.totalPnlPercent >= 0
+                                        ? 'text-emerald-400'
+                                        : 'text-rose-400'
+                                    }`}
+                                  >
+                                    {item.st.totalPnlPercent >= 0 ? '+' : ''}
+                                    {item.st.totalPnlPercent.toFixed(1)}%
+                                  </div>
+                                </>
+                              ) : (
+                                <div className="text-slate-500 mt-0.5">—</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    ))
+                  )
+                ) : monthlyBreakdown.length === 0 ? (
+                  <div className="py-8 px-4 text-center font-sans text-xs text-slate-500">
+                    Для {getAssetPairLabel(assetInfo.symbol)} по выбранной стратегии пока нет помесячной истории.
+                  </div>
+                ) : (
+                  monthlyBreakdown.map((m) => {
+                    const spanLabel = formatStatsPeriodLabel(
+                      m.stats.periodStartTimestamp,
+                      m.stats.periodEndTimestamp
+                    );
+                    return (
+                      <div
+                        key={m.monthKey}
+                        className="py-2.5 px-3 flex items-center justify-between gap-2"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-sans text-xs font-semibold text-white">
+                            {m.monthLabel}
+                          </div>
+                          <div className="text-[10px] text-slate-400 mt-0.5">
+                            {m.stats.winningTrades}W / {m.stats.losingTrades}L · PF{' '}
+                            {m.stats.profitFactor.toFixed(2)}
+                            {spanLabel ? ` · ${spanLabel}` : ''}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0">
+                          <div className="font-semibold text-emerald-400">
+                            {m.stats.winRate.toFixed(1)}%
+                          </div>
+                          <div
+                            className={`text-[11px] font-medium ${
+                              m.stats.totalPnlPercent >= 0
+                                ? 'text-emerald-400'
+                                : 'text-rose-400'
+                            }`}
+                          >
+                            {m.stats.totalPnlPercent >= 0 ? '+' : ''}
+                            {m.stats.totalPnlPercent.toFixed(2)}%
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
             ) : (
               <div className="divide-y divide-white/[0.05] rounded-xl border border-white/[0.07] bg-[#0B0E14] max-h-[260px] overflow-y-auto text-xs font-mono tabular-nums">
                 {(currentSingleStats?.trades || []).length === 0 ? (
                   <div className="py-8 px-4 text-center font-sans text-xs text-slate-500">
-                    Для {getAssetPairLabel(assetInfo.symbol)} по выбранной стратегии завершенных сделок пока нет.
+                    Для {getAssetPairLabel(assetInfo.symbol)} за выбранный период завершенных сделок пока нет.
                   </div>
                 ) : (
-                  (currentSingleStats?.trades || []).slice(0, 20).map((t) => (
+                  (currentSingleStats?.trades || []).slice(0, 100).map((t) => (
                     <div
                       key={t.id}
                       className="py-2.5 px-3 flex items-center justify-between gap-2"

@@ -185,55 +185,81 @@ async function fetchKrakenCandles(
 const DZENGI_INTERVALS: Record<TimeframeId, { interval: string; stepMs: number; minLookbackDays: number }> = {
   '1m': { interval: '1m', stepMs: 60 * 1000, minLookbackDays: 2 },
   '5m': { interval: '5m', stepMs: 5 * 60 * 1000, minLookbackDays: 4 },
-  '15m': { interval: '15m', stepMs: 15 * 60 * 1000, minLookbackDays: 8 },
-  '30m': { interval: '30m', stepMs: 30 * 60 * 1000, minLookbackDays: 14 },
-  '1h': { interval: '1h', stepMs: 60 * 60 * 1000, minLookbackDays: 26 },
-  '4h': { interval: '4h', stepMs: 4 * 60 * 60 * 1000, minLookbackDays: 65 },
+  '15m': { interval: '15m', stepMs: 15 * 60 * 1000, minLookbackDays: 10 },
+  '30m': { interval: '30m', stepMs: 30 * 60 * 1000, minLookbackDays: 25 },
+  '1h': { interval: '1h', stepMs: 60 * 60 * 1000, minLookbackDays: 45 },
+  '4h': { interval: '4h', stepMs: 4 * 60 * 60 * 1000, minLookbackDays: 95 },
   '1d': { interval: '1d', stepMs: 24 * 60 * 60 * 1000, minLookbackDays: 380 },
 };
 
+let dzengiKlineQueue: Promise<unknown> = Promise.resolve();
+let lastDzengiKlineAt = 0;
+
+function enqueueDzengiKlineRequest<T>(task: () => Promise<T>): Promise<T> {
+  const run = async (): Promise<T> => {
+    const elapsed = Date.now() - lastDzengiKlineAt;
+    if (elapsed < 140) {
+      await new Promise((resolve) => setTimeout(resolve, 140 - elapsed));
+    }
+    try {
+      return await task();
+    } finally {
+      lastDzengiKlineAt = Date.now();
+    }
+  };
+  const next = dzengiKlineQueue.then(run, run);
+  dzengiKlineQueue = next.catch(() => undefined);
+  return next;
+}
+
 /**
- * Fetch from Dzengi public REST API adapter (commodities & indices)
+ * Fetch from Dzengi public REST API adapter (commodities, indices & forex)
  */
 async function fetchDzengiCandles(
   symbol: CryptoSymbol,
   timeframe: TimeframeId,
-  limit: number = 220
+  limit: number = 1000
 ): Promise<Candle[]> {
   const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol);
   const dzSym = asset?.dzengiSymbol || symbol;
   const tfCfg = DZENGI_INTERVALS[timeframe] || DZENGI_INTERVALS['30m'];
-  const lookbackMs = Math.max(
-    limit * tfCfg.stepMs * 2.2,
-    tfCfg.minLookbackDays * 24 * 60 * 60 * 1000
-  );
-  const startTime = Date.now() - Math.round(lookbackMs);
   const reqLimit = Math.min(1000, Math.max(500, limit));
-
   const url = `https://api-adapter.dzengi.com/api/v1/klines?symbol=${encodeURIComponent(
     dzSym
-  )}&interval=${tfCfg.interval}&limit=${reqLimit}&startTime=${startTime}`;
+  )}&interval=${tfCfg.interval}&limit=${reqLimit}`;
 
-  const res = await fetch(url, { headers: { Accept: 'application/json' } });
-  if (!res.ok) throw new Error(`Dzengi HTTP ${res.status}`);
-  const data = await res.json();
-  if (!Array.isArray(data) || data.length === 0) {
-    throw new Error('Dzengi empty payload');
-  }
+  return enqueueDzengiKlineRequest(async () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      const data = await res.json().catch(() => null);
+      if (
+        (!res.ok || (data && !Array.isArray(data) && data.code === -1001)) &&
+        attempt === 0
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        continue;
+      }
+      if (!res.ok) throw new Error(`Dzengi HTTP ${res.status}`);
+      if (!Array.isArray(data) || data.length === 0) {
+        throw new Error('Dzengi empty payload');
+      }
 
-  const parsed: Candle[] = data
-    .map((item: any) => ({
-      timestamp: Number(item[0]),
-      open: parseFloat(item[1]),
-      high: parseFloat(item[2]),
-      low: parseFloat(item[3]),
-      close: parseFloat(item[4]),
-      volume: parseFloat(item[5]) || 0,
-    }))
-    .filter((c) => !isNaN(c.timestamp) && !isNaN(c.close) && c.close > 0);
+      const parsed: Candle[] = data
+        .map((item: any) => ({
+          timestamp: Number(item[0]),
+          open: parseFloat(item[1]),
+          high: parseFloat(item[2]),
+          low: parseFloat(item[3]),
+          close: parseFloat(item[4]),
+          volume: parseFloat(item[5]) || 0,
+        }))
+        .filter((c) => !isNaN(c.timestamp) && !isNaN(c.close) && c.close > 0);
 
-  parsed.sort((a, b) => a.timestamp - b.timestamp);
-  return parsed.slice(-limit);
+      parsed.sort((a, b) => a.timestamp - b.timestamp);
+      return parsed.slice(-limit);
+    }
+    throw new Error('Dzengi klines retry exhausted');
+  });
 }
 
 /**
@@ -254,38 +280,7 @@ export async function fetchHistoricalCandles(
         return { candles, actualSource: 'DZENGI' };
       }
     } catch {
-      // retry once without startTime in case of narrow window
-      try {
-        const dzSym = asset.dzengiSymbol || symbol;
-        const interval = (DZENGI_INTERVALS[timeframe] || DZENGI_INTERVALS['30m']).interval;
-        const res = await fetch(
-          `https://api-adapter.dzengi.com/api/v1/klines?symbol=${encodeURIComponent(
-            dzSym
-          )}&interval=${interval}&limit=${Math.min(500, Math.max(220, limit))}`
-        );
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data) && data.length > 20) {
-            const parsed: Candle[] = data
-              .map((item: any) => ({
-                timestamp: Number(item[0]),
-                open: parseFloat(item[1]),
-                high: parseFloat(item[2]),
-                low: parseFloat(item[3]),
-                close: parseFloat(item[4]),
-                volume: parseFloat(item[5]) || 0,
-              }))
-              .filter((c) => !isNaN(c.timestamp) && !isNaN(c.close) && c.close > 0)
-              .sort((a, b) => a.timestamp - b.timestamp)
-              .slice(-limit);
-            if (parsed.length > 20) {
-              return { candles: parsed, actualSource: 'DZENGI' };
-            }
-          }
-        }
-      } catch {
-        // fallback below
-      }
+      // fallback below
     }
     const fallbackCandles = generateSyntheticSeedCandles(140, timeframe, symbol);
     return { candles: fallbackCandles, actualSource: 'CALIBRATED_STREAM' };

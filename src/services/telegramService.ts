@@ -829,7 +829,7 @@ async function computeFallbackMarketOverview4h(
   return Promise.all(
     CRYPTO_ASSETS.map(async (asset) => {
       const [m4h, m30] = await Promise.all([
-        fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+        fetchHistoricalCandles(exchange, '4h', 400, asset.symbol),
         fetchHistoricalCandles(exchange, '30m', 60, asset.symbol),
       ]);
       const trend4h = computeLatest4hTrendInfo(asset.symbol, m4h.candles);
@@ -865,8 +865,8 @@ async function buildTopPairsMessageAndKeyboard(
     : await Promise.all(
         CRYPTO_ASSETS.map(async (asset) => {
           const [market30m, market4h] = await Promise.all([
-            fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
-            fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+            fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
+            fetchHistoricalCandles(exchange, '4h', 400, asset.symbol),
           ]);
           const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
           return {
@@ -1097,8 +1097,8 @@ export async function processTelegramBotUpdate(
           keaStats = pair.kea_alpha;
         } else {
           const [market30m, market4h] = await Promise.all([
-            fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
-            fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+            fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
+            fetchHistoricalCandles(exchange, '4h', 400, asset.symbol),
           ]);
           const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
           keaStats = evaluateStrategyStats(
@@ -1114,8 +1114,8 @@ export async function processTelegramBotUpdate(
         }
       } else {
         const [market30m, market4h] = await Promise.all([
-          fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
-          fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+          fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
+          fetchHistoricalCandles(exchange, '4h', 400, asset.symbol),
         ]);
         const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
         rsiStats = evaluateStrategyStats(
@@ -1175,8 +1175,8 @@ export async function processTelegramBotUpdate(
         : await Promise.all(
             CRYPTO_ASSETS.map(async (asset) => {
               const [market30m, market4h] = await Promise.all([
-                fetchHistoricalCandles(exchange, '30m', 220, asset.symbol),
-                fetchHistoricalCandles(exchange, '4h', 250, asset.symbol),
+                fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
+                fetchHistoricalCandles(exchange, '4h', 400, asset.symbol),
               ]);
               const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
               const rsi = evaluateStrategyStats(

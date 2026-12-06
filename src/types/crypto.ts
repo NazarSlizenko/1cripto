@@ -609,6 +609,8 @@ export interface CompletedTradeRecord {
   exitReason: 'TP' | 'SL' | 'SIGNAL';
 }
 
+export type StatsPeriodFilter = 'all' | 'current_month' | 'prev_month' | '7d';
+
 export interface StrategyPairStats {
   symbol: CryptoSymbol;
   baseAsset: string;
@@ -626,7 +628,15 @@ export interface StrategyPairStats {
   profitFactor: number;
   bestTradePercent: number;
   worstTradePercent: number;
+  periodStartTimestamp?: number;
+  periodEndTimestamp?: number;
   trades: CompletedTradeRecord[];
+}
+
+export interface MonthlyStrategyStatsRow {
+  monthKey: string;
+  monthLabel: string;
+  stats: StrategyPairStats;
 }
 
 export type DzengiMarketMode = 'LEVERAGE' | 'SPOT';
