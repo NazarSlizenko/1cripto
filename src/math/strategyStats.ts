@@ -219,11 +219,17 @@ export function mergeDbAndLive30mStats(
   }
 
   const liveById = new Set(liveStats.trades.map((t) => t.id));
-  const historicalTrades = dbStats.trades.filter(
-    (t) =>
-      !liveById.has(t.id) &&
-      (liveWindowStartTs <= 0 || t.exitTimestamp < liveWindowStartTs)
-  );
+  const historicalTrades = dbStats.trades.filter((t) => {
+    if (liveById.has(t.id)) return false;
+    if (liveWindowStartTs <= 0 || t.exitTimestamp < liveWindowStartTs) return true;
+    if (t.entryTimestamp < liveWindowStartTs) {
+      const overlapsLive = liveStats.trades.some(
+        (lt) => lt.entryTimestamp <= t.exitTimestamp && lt.exitTimestamp >= t.entryTimestamp
+      );
+      return !overlapsLive;
+    }
+    return false;
+  });
 
   if (historicalTrades.length === 0) {
     return liveStats;

@@ -269,13 +269,13 @@ export async function getAll30mStatsFromDb(): Promise<
 > {
   if (!isDatabaseConfigured()) return {};
   try {
-    // Ограничиваем выборку последними 2400 записями для экономии RAM (512 MB Render)
+    // Выборка до 5000 последних сделок (~2-3 месяца по 23 активам, ~1 МБ в памяти)
     const rows = await db
       .select()
       .from(trades)
       .where(eq(trades.timeframe, '30m'))
       .orderBy(desc(trades.exitTimestamp))
-      .limit(2400);
+      .limit(5000);
 
     const grouped: Record<string, (typeof trades.$inferSelect)[]> = {};
     for (const r of rows) {
