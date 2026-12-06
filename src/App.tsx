@@ -303,10 +303,12 @@ export default function App() {
   }, []);
 
   // Проверка доступности серверного бэкенда
+  const [backendChecked, setBackendChecked] = useState(false);
   useEffect(() => {
     fetch('/api/health')
       .then((r) => setHasServerBackend(r.ok))
-      .catch(() => setHasServerBackend(false));
+      .catch(() => setHasServerBackend(false))
+      .finally(() => setBackendChecked(true));
   }, []);
 
   // Подписка на авторизацию Firebase Google Auth (токен хранится только в памяти)
@@ -409,9 +411,9 @@ export default function App() {
     }
   };
 
-  // Резервный опрос кнопок Telegram-бота из браузера (если приложение запущено без server.ts)
+  // Резервный опрос кнопок Telegram-бота из браузера (только если серверный бэкенд недоступен)
   useEffect(() => {
-    if (hasServerBackend || !telegramConfig.botToken.trim()) return;
+    if (!backendChecked || hasServerBackend || !telegramConfig.botToken.trim()) return;
     let offset = 0;
     let busy = false;
     const timer = setInterval(async () => {
@@ -446,7 +448,7 @@ export default function App() {
       }
     }, 3000);
     return () => clearInterval(timer);
-  }, [hasServerBackend, telegramConfig.botToken, exchange, strategyConfig, bjConfig, keaConfig]);
+  }, [backendChecked, hasServerBackend, telegramConfig.botToken, exchange, strategyConfig, bjConfig, keaConfig]);
 
   // Автоматическая синхронизация всех настроек с сервером с дебаунсом 800мс (только для авторизованного пользователя)
   useEffect(() => {
@@ -1384,13 +1386,26 @@ export default function App() {
     }
   };
 
-  // Отправка конкретного отчета статистики 30м в Telegram с кнопками переключения
+  // Отправка конкретного отчета статистики 30м в Telegram с кнопками переключения (приоритет данным из БД)
   const handleSendSelectedStatsTelegram = async (
     targetSymbol: CryptoSymbol,
     mode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
   ) => {
-    const pairStats = stats30mBySymbol[targetSymbol];
+    const pairStats = dbStats30mBySymbol[targetSymbol] || stats30mBySymbol[targetSymbol];
     if (!pairStats) return;
+    const keaStats =
+      pairStats.kea_alpha ||
+      stats30mBySymbol[targetSymbol]?.kea_alpha ||
+      evaluateStrategyStats(
+        [],
+        strategyConfig,
+        bjConfig,
+        targetSymbol,
+        'kea_alpha',
+        '30m',
+        undefined,
+        keaConfig
+      );
     setIsSendingTelegram(true);
     setTelegramFeedback(null);
 
@@ -1400,11 +1415,11 @@ export default function App() {
         : mode === 'bj_bot'
         ? formatTelegramStrategyStatsReport(pairStats.bj_bot)
         : mode === 'kea_alpha'
-        ? formatTelegramStrategyStatsReport(pairStats.kea_alpha)
+        ? formatTelegramStrategyStatsReport(keaStats)
         : formatTelegramBothStrategiesReport(
             pairStats.rsi_bb,
             pairStats.bj_bot,
-            pairStats.kea_alpha
+            keaStats
           );
 
     const res = await sendTelegramAlert(

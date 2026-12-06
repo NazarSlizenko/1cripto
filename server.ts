@@ -67,6 +67,7 @@ import {
   cleanupOldSentSignals,
   getAll30mStatsFromDb,
   getLatestBotConfig,
+  getPairStats30mFromDb,
   getRecentSentSignalIds,
   getUserBotConfig,
   markSignalSentInDb,
@@ -1554,11 +1555,38 @@ async function startServer() {
             botState.bjConfig,
             {
               getPairStats30m: async (sym) => {
-                const dbAll = await getCachedDbAll30mStats();
-                return computeReconciledPairStats30m(sym, dbAll[sym]);
+                if (canUseDb()) {
+                  try {
+                    return await getPairStats30mFromDb(sym);
+                  } catch (err) {
+                    handleDbError('tg:getPairStats30mFromDb', err);
+                  }
+                }
+                const cached = cachedDbStats30m?.data[sym];
+                if (cached) return cached;
+                return computeReconciledPairStats30m(sym);
               },
               getAllSummary30m: async () => {
-                const all = await getCachedAll30mStats();
+                let all: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
+                if (canUseDb()) {
+                  try {
+                    // Обновляем кэш БД не реже раза в 2 минуты при запросе сводки/топа из ТГ
+                    if (
+                      !cachedDbStats30m ||
+                      Date.now() - cachedDbStats30m.updatedAt > 2 * 60 * 1000
+                    ) {
+                      const freshDb = await getAll30mStatsFromDb();
+                      seedPersistedTradeIds(freshDb);
+                      cachedDbStats30m = { updatedAt: Date.now(), data: freshDb };
+                    }
+                    all = cachedDbStats30m.data;
+                  } catch (err) {
+                    handleDbError('tg:getAll30mStatsFromDb', err);
+                    all = cachedDbStats30m?.data || {};
+                  }
+                } else {
+                  all = await getCachedAll30mStats();
+                }
                 return CRYPTO_ASSETS.map((a) => {
                   const entry = all[a.symbol];
                   return {

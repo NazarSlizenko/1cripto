@@ -28,39 +28,56 @@ import { combineArchivesAndTrades, getMonthKeyFromTs } from '../math/strategySta
 
 let monthlyStatsTableEnsured = false;
 
-export async function ensureMonthlyStatsTable(): Promise<void> {
-  if (monthlyStatsTableEnsured || !isDatabaseConfigured()) return;
+export async function ensureMonthlyStatsTable(): Promise<boolean> {
+  if (monthlyStatsTableEnsured) return true;
+  if (!isDatabaseConfigured()) return false;
   const pool = createPool();
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS monthly_stats (
-      id SERIAL PRIMARY KEY,
-      summary_key TEXT NOT NULL UNIQUE,
-      month_key TEXT NOT NULL,
-      month_label TEXT NOT NULL,
-      symbol TEXT NOT NULL,
-      base_asset TEXT NOT NULL,
-      strategy_id TEXT NOT NULL,
-      timeframe TEXT NOT NULL DEFAULT '30m',
-      total_trades INTEGER NOT NULL,
-      winning_trades INTEGER NOT NULL,
-      losing_trades INTEGER NOT NULL,
-      win_rate DOUBLE PRECISION NOT NULL,
-      total_pnl_percent DOUBLE PRECISION NOT NULL,
-      gross_profit_percent DOUBLE PRECISION NOT NULL,
-      gross_loss_percent DOUBLE PRECISION NOT NULL,
-      avg_win_percent DOUBLE PRECISION NOT NULL,
-      avg_loss_percent DOUBLE PRECISION NOT NULL,
-      profit_factor DOUBLE PRECISION NOT NULL,
-      best_trade_percent DOUBLE PRECISION NOT NULL,
-      worst_trade_percent DOUBLE PRECISION NOT NULL,
-      period_start_timestamp BIGINT NOT NULL,
-      period_end_timestamp BIGINT NOT NULL,
-      created_at TIMESTAMP NOT NULL DEFAULT NOW()
-    );
-    CREATE INDEX IF NOT EXISTS monthly_stats_month_sym_strat_idx
-      ON monthly_stats (month_key, symbol, strategy_id);
-  `);
-  monthlyStatsTableEnsured = true;
+  try {
+    const check = await pool.query(`SELECT to_regclass('public.monthly_stats') AS reg`);
+    if (check.rows?.[0]?.reg) {
+      monthlyStatsTableEnsured = true;
+      return true;
+    }
+  } catch {
+    // ignore check error and try creation below
+  }
+
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS monthly_stats (
+        id SERIAL PRIMARY KEY,
+        summary_key TEXT NOT NULL UNIQUE,
+        month_key TEXT NOT NULL,
+        month_label TEXT NOT NULL,
+        symbol TEXT NOT NULL,
+        base_asset TEXT NOT NULL,
+        strategy_id TEXT NOT NULL,
+        timeframe TEXT NOT NULL DEFAULT '30m',
+        total_trades INTEGER NOT NULL,
+        winning_trades INTEGER NOT NULL,
+        losing_trades INTEGER NOT NULL,
+        win_rate DOUBLE PRECISION NOT NULL,
+        total_pnl_percent DOUBLE PRECISION NOT NULL,
+        gross_profit_percent DOUBLE PRECISION NOT NULL,
+        gross_loss_percent DOUBLE PRECISION NOT NULL,
+        avg_win_percent DOUBLE PRECISION NOT NULL,
+        avg_loss_percent DOUBLE PRECISION NOT NULL,
+        profit_factor DOUBLE PRECISION NOT NULL,
+        best_trade_percent DOUBLE PRECISION NOT NULL,
+        worst_trade_percent DOUBLE PRECISION NOT NULL,
+        period_start_timestamp BIGINT NOT NULL,
+        period_end_timestamp BIGINT NOT NULL,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS monthly_stats_month_sym_strat_idx
+        ON monthly_stats (month_key, symbol, strategy_id);
+    `);
+    monthlyStatsTableEnsured = true;
+    return true;
+  } catch {
+    // Пользователь БД без прав DDL на schema public: продолжаем работу по таблице trades без падения
+    return false;
+  }
 }
 
 function mapMonthlyArchiveRow(
@@ -119,13 +136,13 @@ function summarizeTradeRows(
     exitReason: r.exitReason as 'TP' | 'SL' | 'SIGNAL',
   }));
 
-  const recentAsc = [...mappedDesc].slice(0, 150).reverse();
+  const allAsc = [...mappedDesc].reverse();
   const combined = combineArchivesAndTrades(
     symbol,
     strategyId,
     '30m',
     archives,
-    recentAsc,
+    allAsc,
     archives.length > 0 ? { allMonthlyArchives: archives } : undefined
   );
 
@@ -307,7 +324,8 @@ export async function archiveClosedMonthsInDb(options?: {
   forcePrevMonth?: boolean;
 }): Promise<number> {
   if (!isDatabaseConfigured()) return 0;
-  await ensureMonthlyStatsTable();
+  const hasTable = await ensureMonthlyStatsTable();
+  if (!hasTable) return 0;
 
   const nowMs = options?.nowMs ?? Date.now();
   const nowDate = new Date(nowMs);
@@ -526,21 +544,23 @@ export async function getAll30mStatsFromDb(): Promise<
 > {
   if (!isDatabaseConfigured()) return {};
   try {
-    await ensureMonthlyStatsTable();
+    const hasMonthlyTable = await ensureMonthlyStatsTable();
 
-    // Параллельно берем свежие 5000 сделок (для списка сделок и текущего месяца) и архив закрытых месяцев
+    // Параллельно берем сделки из БД и архив закрытых месяцев
     const [rows, archiveRows] = await Promise.all([
       db
         .select()
         .from(trades)
         .where(eq(trades.timeframe, '30m'))
         .orderBy(desc(trades.exitTimestamp))
-        .limit(5000),
-      db
-        .select()
-        .from(monthlyStats)
-        .where(eq(monthlyStats.timeframe, '30m'))
-        .orderBy(desc(monthlyStats.monthKey)),
+        .limit(10000),
+      hasMonthlyTable
+        ? db
+            .select()
+            .from(monthlyStats)
+            .where(eq(monthlyStats.timeframe, '30m'))
+            .orderBy(desc(monthlyStats.monthKey))
+        : Promise.resolve([]),
     ]);
 
     const grouped: Record<string, (typeof trades.$inferSelect)[]> = {};
@@ -606,7 +626,7 @@ export async function getPairStats30mFromDb(
     };
   }
   try {
-    await ensureMonthlyStatsTable();
+    const hasMonthlyTable = await ensureMonthlyStatsTable();
     const [rsiRows, bjRows, keaRows, archRows] = await Promise.all([
       db
         .select()
@@ -619,7 +639,7 @@ export async function getPairStats30mFromDb(
           )
         )
         .orderBy(desc(trades.exitTimestamp))
-        .limit(300),
+        .limit(1000),
       db
         .select()
         .from(trades)
@@ -631,7 +651,7 @@ export async function getPairStats30mFromDb(
           )
         )
         .orderBy(desc(trades.exitTimestamp))
-        .limit(300),
+        .limit(1000),
       db
         .select()
         .from(trades)
@@ -644,12 +664,14 @@ export async function getPairStats30mFromDb(
           )
         )
         .orderBy(desc(trades.exitTimestamp))
-        .limit(300),
-      db
-        .select()
-        .from(monthlyStats)
-        .where(and(eq(monthlyStats.symbol, symbol), eq(monthlyStats.timeframe, '30m')))
-        .orderBy(desc(monthlyStats.monthKey)),
+        .limit(1000),
+      hasMonthlyTable
+        ? db
+            .select()
+            .from(monthlyStats)
+            .where(and(eq(monthlyStats.symbol, symbol), eq(monthlyStats.timeframe, '30m')))
+            .orderBy(desc(monthlyStats.monthKey))
+        : Promise.resolve([]),
     ]);
 
     const rsiArch = archRows.filter((a) => a.strategyId === 'rsi_bb').map(mapMonthlyArchiveRow);
