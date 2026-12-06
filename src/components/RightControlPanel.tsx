@@ -115,6 +115,14 @@ interface RightControlPanelProps {
     dryRun: boolean;
   }) => Promise<void>;
   onCloseDzengiPosition: (positionId: string) => Promise<void>;
+  activeTab?: 'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals';
+  onTabChange?: (tab: 'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals') => void;
+  selectedStatsStrategy?: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both';
+  onSelectStatsStrategy?: (s: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both') => void;
+  statsPeriod?: StatsPeriodFilter;
+  onChangeStatsPeriod?: (p: StatsPeriodFilter) => void;
+  customRange?: CustomStatsDateRange;
+  onChangeCustomRange?: (r: CustomStatsDateRange) => void;
 }
 
 interface ToggleSwitchProps {
@@ -198,10 +206,24 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   onFetchDzengiLeverage,
   onManualDzengiOrder,
   onCloseDzengiPosition,
+  activeTab: controlledTab,
+  onTabChange,
+  selectedStatsStrategy: controlledStatsStrategy,
+  onSelectStatsStrategy,
+  statsPeriod: controlledStatsPeriod,
+  onChangeStatsPeriod,
+  customRange: controlledCustomRange,
+  onChangeCustomRange,
 }) => {
-  const [activeTab, setActiveTab] = useState<
+  const [internalTab, setInternalTab] = useState<
     'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals'
   >('strategy');
+  const activeTab = controlledTab ?? internalTab;
+  const setActiveTab = (t: 'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals') => {
+    setInternalTab(t);
+    onTabChange?.(t);
+  };
+
   const [showTgHelp, setShowTgHelp] = useState(false);
   const [isCoinDropdownOpen, setIsCoinDropdownOpen] = useState(false);
   const [expandedStrategyInfo, setExpandedStrategyInfo] = useState<
@@ -209,13 +231,25 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   >(null);
 
   // Состояние фильтров в разделе «Статистика 30м»
-  const [selectedStatsStrategy, setSelectedStatsStrategy] = useState<
+  const [internalStatsStrategy, setInternalStatsStrategy] = useState<
     'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
   >('rsi_bb');
-  const [statsPeriod, setStatsPeriod] = useState<StatsPeriodFilter>('all');
+  const selectedStatsStrategy = controlledStatsStrategy ?? internalStatsStrategy;
+  const setSelectedStatsStrategy = (s: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both') => {
+    setInternalStatsStrategy(s);
+    onSelectStatsStrategy?.(s);
+  };
+
+  const [internalStatsPeriod, setInternalStatsPeriod] = useState<StatsPeriodFilter>('all');
+  const statsPeriod = controlledStatsPeriod ?? internalStatsPeriod;
+  const setStatsPeriod = (p: StatsPeriodFilter) => {
+    setInternalStatsPeriod(p);
+    onChangeStatsPeriod?.(p);
+  };
+
   const [isPeriodDropdownOpen, setIsPeriodDropdownOpen] = useState(false);
   const periodDropdownRef = useRef<HTMLDivElement | null>(null);
-  const [customRange, setCustomRange] = useState<CustomStatsDateRange>(() => {
+  const [internalCustomRange, setInternalCustomRange] = useState<CustomStatsDateRange>(() => {
     const now = new Date();
     const toLocal = (d: Date) =>
       `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
@@ -224,6 +258,15 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
     const start = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
     return { fromDate: toLocal(start), toDate: toLocal(now) };
   });
+  const customRange = controlledCustomRange ?? internalCustomRange;
+  const setCustomRange = (
+    updater: CustomStatsDateRange | ((prev: CustomStatsDateRange) => CustomStatsDateRange)
+  ) => {
+    const next = typeof updater === 'function' ? updater(customRange) : updater;
+    setInternalCustomRange(next);
+    onChangeCustomRange?.(next);
+  };
+
   const [statsSubView, setStatsSubView] = useState<'all_coins' | 'trades' | 'monthly'>('all_coins');
 
   useEffect(() => {

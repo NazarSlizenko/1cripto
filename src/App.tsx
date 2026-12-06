@@ -17,6 +17,7 @@ import {
   Candle,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  CustomStatsDateRange,
   DEFAULT_DZENGI_TRADE_CONFIG,
   DzengiAccountSummary,
   DzengiAutoTradeConfig,
@@ -31,6 +32,7 @@ import {
   KeaBarPoint,
   KeaConfig,
   RsiBbStrategyConfig,
+  StatsPeriodFilter,
   StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
@@ -49,6 +51,7 @@ import {
 } from './math/trendFilter';
 import {
   evaluateStrategyStats,
+  filterPairStatsByPeriod,
   formatTelegramBothStrategiesReport,
   formatTelegramStrategyStatsReport,
   mergeDbAndLive30mStats,
@@ -63,6 +66,7 @@ import {
 } from './services/telegramService';
 import { InteractiveChart } from './components/InteractiveChart';
 import { RightControlPanel } from './components/RightControlPanel';
+import { StatsAnalyticsChart } from './components/StatsAnalyticsChart';
 import { LogIn, LogOut, RefreshCw, Wallet } from 'lucide-react';
 
 const SYNC_INTERVAL_MS = 10000;
@@ -123,6 +127,22 @@ export default function App() {
   const [symbol, setSymbol] = useState<CryptoSymbol>('BTCUSDT');
   const exchange: ExchangeId = 'binance';
   const [timeframe, setTimeframe] = useState<TimeframeId>('30m');
+  const [rightPanelTab, setRightPanelTab] = useState<
+    'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals'
+  >('strategy');
+  const [selectedStatsStrategy, setSelectedStatsStrategy] = useState<
+    'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
+  >('rsi_bb');
+  const [statsPeriod, setStatsPeriod] = useState<StatsPeriodFilter>('all');
+  const [statsCustomRange, setStatsCustomRange] = useState<CustomStatsDateRange>(() => {
+    const now = new Date();
+    const toLocal = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+    const start = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+    return { fromDate: toLocal(start), toDate: toLocal(now) };
+  });
 
   // Свечи по всем криптовалютам для одновременного поиска сигналов
   const [candlesBySymbol, setCandlesBySymbol] = useState<
@@ -1604,8 +1624,14 @@ export default function App() {
 
       {/* Основная рабочая сетка терминала */}
       <main className="flex-1 max-w-[1680px] w-full mx-auto px-3 sm:px-6 py-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-        {/* ЛЕВАЯ КОЛОНКА: Интерактивный график */}
-        <div className="lg:col-span-8 lg:sticky lg:top-4 min-w-0">
+        {/* ЛЕВАЯ КОЛОНКА: Интерактивный график + график статистики в разделе «Статистика 30м» */}
+        <div
+          className={
+            rightPanelTab === 'stats30m'
+              ? 'lg:col-span-8 flex flex-col gap-4 min-w-0'
+              : 'lg:col-span-8 lg:sticky lg:top-4 min-w-0'
+          }
+        >
           <InteractiveChart
             symbol={symbol}
             onSymbolChange={setSymbol}
@@ -1623,6 +1649,48 @@ export default function App() {
             timeframe={timeframe}
             onTimeframeChange={setTimeframe}
           />
+
+          {rightPanelTab === 'stats30m' && (() => {
+            const statsNowMs = Date.now();
+            const rawStats = stats30mBySymbol[symbol];
+            const filteredStats = rawStats
+              ? {
+                  rsi_bb: filterPairStatsByPeriod(
+                    rawStats.rsi_bb,
+                    statsPeriod,
+                    statsNowMs,
+                    statsCustomRange
+                  ),
+                  bj_bot: filterPairStatsByPeriod(
+                    rawStats.bj_bot,
+                    statsPeriod,
+                    statsNowMs,
+                    statsCustomRange
+                  ),
+                  kea_alpha: rawStats.kea_alpha
+                    ? filterPairStatsByPeriod(
+                        rawStats.kea_alpha,
+                        statsPeriod,
+                        statsNowMs,
+                        statsCustomRange
+                      )
+                    : undefined,
+                }
+              : undefined;
+            return (
+              <StatsAnalyticsChart
+                symbol={symbol}
+                onSelectSymbol={setSymbol}
+                selectedStrategy={selectedStatsStrategy}
+                statsPeriod={statsPeriod}
+                customRange={statsCustomRange}
+                nowMs={statsNowMs}
+                activePairStats={filteredStats}
+                rawActivePairStats={rawStats}
+                stats30mBySymbol={stats30mBySymbol}
+              />
+            );
+          })()}
         </div>
 
         {/* ПРАВАЯ КОЛОНКА: Аналитика, стратегии, статистика и Telegram-управление */}
@@ -1672,6 +1740,14 @@ export default function App() {
             onFetchDzengiLeverage={handleFetchDzengiLeverage}
             onManualDzengiOrder={handleManualDzengiOrder}
             onCloseDzengiPosition={handleCloseDzengiPosition}
+            activeTab={rightPanelTab}
+            onTabChange={setRightPanelTab}
+            selectedStatsStrategy={selectedStatsStrategy}
+            onSelectStatsStrategy={setSelectedStatsStrategy}
+            statsPeriod={statsPeriod}
+            onChangeStatsPeriod={setStatsPeriod}
+            customRange={statsCustomRange}
+            onChangeCustomRange={setStatsCustomRange}
           />
         </div>
       </main>
