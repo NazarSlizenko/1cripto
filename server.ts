@@ -171,6 +171,10 @@ const simulatedPositionsByKey = new Map<
 >();
 let hasSyncedInitialDzengiPositions = false;
 const persistedTradeIds = new Set<string>();
+const existingTradesByBucket = new Map<
+  string,
+  Array<{ entryTimestamp: number; exitTimestamp: number; direction: string }>
+>();
 const cachedUserConfigByUid = new Map<string, string>();
 let ownerUidLock: string | null = null;
 let dbHydrated = false;
@@ -349,14 +353,27 @@ async function hydrateStateFromDbOnce(): Promise<void> {
   }
 }
 
+function addExistingTradeToIndex(t: CompletedTradeRecord): void {
+  persistedTradeIds.add(t.id);
+  const bucketKey = `${t.symbol}:${t.strategyId}`;
+  const list = existingTradesByBucket.get(bucketKey) || [];
+  list.push({
+    entryTimestamp: t.entryTimestamp,
+    exitTimestamp: t.exitTimestamp,
+    direction: t.direction,
+  });
+  existingTradesByBucket.set(bucketKey, list);
+}
+
 function seedPersistedTradeIds(
   dbData: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
 ): void {
+  existingTradesByBucket.clear();
   for (const bundle of Object.values(dbData)) {
     if (!bundle) continue;
-    for (const t of bundle.rsi_bb.trades) persistedTradeIds.add(t.id);
-    for (const t of bundle.bj_bot.trades) persistedTradeIds.add(t.id);
-    for (const t of bundle.kea_alpha.trades) persistedTradeIds.add(t.id);
+    for (const t of bundle.rsi_bb.trades) addExistingTradeToIndex(t);
+    for (const t of bundle.bj_bot.trades) addExistingTradeToIndex(t);
+    for (const t of bundle.kea_alpha.trades) addExistingTradeToIndex(t);
   }
 }
 
@@ -411,10 +428,12 @@ async function sync30mTradesToPostgres(): Promise<void> {
           fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
           getCached4hTrend(asset.symbol, exchange),
         ]);
+        if (market30m.actualSource === 'CALIBRATED_STREAM') continue;
         const candles = market30m.candles;
         if (!candles || candles.length < 30) continue;
 
         const latestOpenCandleTs = candles[candles.length - 1].timestamp;
+        const backfillCutoffTs = Date.now() - 36 * 60 * 60 * 1000;
 
         const rsiStats = evaluateStrategyStats(
           candles,
@@ -448,13 +467,29 @@ async function sync30mTradesToPostgres(): Promise<void> {
         );
 
         for (const t of [...rsiStats.trades, ...bjStats.trades, ...keaStats.trades]) {
-          // Сохраняем только полностью закрытые и еще не записанные в БД сделки
-          if (
-            !persistedTradeIds.has(t.id) &&
-            (t.exitTimestamp < latestOpenCandleTs || t.exitReason !== 'SIGNAL')
-          ) {
-            closedTradesToPersist.push(t);
+          if (persistedTradeIds.has(t.id)) continue;
+          if (t.exitTimestamp >= latestOpenCandleTs && t.exitReason === 'SIGNAL') continue;
+
+          const bucketKey = `${t.symbol}:${t.strategyId}`;
+          const existingBucket = existingTradesByBucket.get(bucketKey) || [];
+          // Если у пары уже есть история в БД, не дописываем задним числом старые (>36ч) сделки с края окна
+          if (existingBucket.length > 0 && t.exitTimestamp < backfillCutoffTs) {
+            continue;
           }
+          // Исключаем сдвинутые по свече дубли той же сделки
+          const overlapsExisting = existingBucket.some(
+            (ex) =>
+              ex.direction === t.direction &&
+              ((t.entryTimestamp < ex.exitTimestamp && t.exitTimestamp > ex.entryTimestamp) ||
+                Math.abs(t.exitTimestamp - ex.exitTimestamp) <= 30 * 60 * 1000)
+          );
+          if (overlapsExisting) {
+            persistedTradeIds.add(t.id);
+            continue;
+          }
+
+          closedTradesToPersist.push(t);
+          addExistingTradeToIndex(t);
         }
       } catch {
         // continue to next coin
@@ -463,9 +498,6 @@ async function sync30mTradesToPostgres(): Promise<void> {
 
     if (closedTradesToPersist.length > 0 && canUseDb()) {
       await saveCompletedTrades30m(closedTradesToPersist);
-      for (const t of closedTradesToPersist) {
-        persistedTradeIds.add(t.id);
-      }
       cachedDbStats30m = null;
       cachedStats30m = null;
     }
@@ -811,6 +843,7 @@ async function runServerMarketScan(): Promise<void> {
           fetchHistoricalCandles(exchange, timeframe, 220, asset.symbol),
           getCached4hTrend(asset.symbol, exchange),
         ]);
+        if (market.actualSource === 'CALIBRATED_STREAM') continue;
         const cList = market.candles;
         if (!cList || cList.length < 30) continue;
 
@@ -1489,10 +1522,12 @@ async function startServer() {
     }
   });
 
-  // Накопленная статистика успешности сделок за 30 мин (из кэша БД в памяти + свежие 1000 свечей)
+  // Накопленная статистика успешности сделок за 30 мин напрямую из PostgreSQL
   app.get('/api/stats/30m', requireAuth, async (_req: AuthRequest, res) => {
     try {
-      const stats = await getCachedAll30mStats();
+      const stats = canUseDb()
+        ? await getCachedDbAll30mStats()
+        : await getCachedAll30mStats();
       res.json({ stats });
     } catch (error: any) {
       console.error('Failed to fetch 30m trade statistics:', error);

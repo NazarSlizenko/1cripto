@@ -488,32 +488,41 @@ export function groupPairStatsByMonth(stats: StrategyPairStats): MonthlyStrategy
 export function mergeDbAndLive30mStats(
   dbStats: StrategyPairStats | undefined,
   liveStats: StrategyPairStats,
-  liveWindowStartTs: number
+  _liveWindowStartTs: number
 ): StrategyPairStats {
   const dbArchives = dbStats?.monthlyArchives || [];
   if (!dbStats || (dbStats.trades.length === 0 && dbArchives.length === 0)) {
     return liveStats;
   }
 
-  const liveById = new Set(liveStats.trades.map((t) => t.id));
-  const historicalTrades = dbStats.trades.filter((t) => {
-    if (liveById.has(t.id)) return false;
-    if (liveWindowStartTs <= 0 || t.exitTimestamp < liveWindowStartTs) return true;
-    if (t.entryTimestamp < liveWindowStartTs) {
-      const overlapsLive = liveStats.trades.some(
-        (lt) => lt.entryTimestamp <= t.exitTimestamp && lt.exitTimestamp >= t.entryTimestamp
-      );
-      return !overlapsLive;
-    }
-    return false;
-  });
-
-  if (historicalTrades.length === 0 && dbArchives.length === 0) {
-    return liveStats;
+  const dbById = new Set(dbStats.trades.map((t) => t.id));
+  let dbLatestExitTs = 0;
+  for (const dt of dbStats.trades) {
+    if (dt.exitTimestamp > dbLatestExitTs) dbLatestExitTs = dt.exitTimestamp;
+  }
+  for (const ar of dbArchives) {
+    if (ar.periodEndTimestamp > dbLatestExitTs) dbLatestExitTs = ar.periodEndTimestamp;
   }
 
-  // Объединяем: свежие сделки + исторические неперекрывающиеся сделки, сортируем от старых к новым
-  const combinedChronological = [...liveStats.trades, ...historicalTrades].sort(
+  // Добавляем только те свежие сделки, которые начались и закрылись строго ПОСЛЕ последней записи в БД
+  // и не пересекаются ни с одной сделкой из БД (прошлое из БД никогда не перезаписывается)
+  const freshLiveTrades = liveStats.trades.filter((lt) => {
+    if (dbById.has(lt.id)) return false;
+    if (dbLatestExitTs > 0 && lt.entryTimestamp < dbLatestExitTs) return false;
+    const overlapsDb = dbStats.trades.some(
+      (dt) =>
+        dt.direction === lt.direction &&
+        lt.entryTimestamp < dt.exitTimestamp &&
+        lt.exitTimestamp > dt.entryTimestamp
+    );
+    return !overlapsDb;
+  });
+
+  if (freshLiveTrades.length === 0 && dbArchives.length === 0) {
+    return dbStats;
+  }
+
+  const combinedChronological = [...dbStats.trades, ...freshLiveTrades].sort(
     (a, b) => a.exitTimestamp - b.exitTimestamp
   );
 
@@ -523,14 +532,14 @@ export function mergeDbAndLive30mStats(
   );
   const mergedEnd = Math.max(
     dbStats.periodEndTimestamp || 0,
-    liveStats.periodEndTimestamp || 0
+    freshLiveTrades.reduce((mx, t) => Math.max(mx, t.exitTimestamp || 0), 0)
   );
 
   if (dbArchives.length > 0) {
     return combineArchivesAndTrades(
-      liveStats.symbol,
-      liveStats.strategyId,
-      liveStats.timeframe,
+      dbStats.symbol,
+      dbStats.strategyId,
+      dbStats.timeframe,
       dbArchives,
       combinedChronological,
       {
@@ -542,9 +551,9 @@ export function mergeDbAndLive30mStats(
   }
 
   return buildPairStatsSummary(
-    liveStats.symbol,
-    liveStats.strategyId,
-    liveStats.timeframe,
+    dbStats.symbol,
+    dbStats.strategyId,
+    dbStats.timeframe,
     combinedChronological,
     {
       startTs: isFinite(mergedStart) ? mergedStart : undefined,
