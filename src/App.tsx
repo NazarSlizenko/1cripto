@@ -1313,15 +1313,11 @@ export default function App() {
       symbol
     );
     const pairLabel = getAssetPairLabel(symbol);
-    const exchangeName = getAssetExchangeName(symbol).toUpperCase();
     const testMessage = [
-      '✅ <b>QuantCrypto: Тестовое соединение успешно!</b>',
+      `✅ <b>QuantCrypto · Подключено</b>`,
       '',
-      `• <b>Инструмент:</b> ${pairLabel} ($${priceStr})`,
-      `• <b>Таймфрейм:</b> ${timeframe} (${exchangeName})`,
-      `• <b>Стратегия 1:</b> RSI (${strategyConfig.rsiPeriod}) + BB (${strategyConfig.bbPeriod}, ${strategyConfig.bbStdDev}σ)`,
-      `• <b>Стратегия 2:</b> Bj Bot (${bjConfig.maType1} ${bjConfig.maLength1} × ${bjConfig.maType2} ${bjConfig.maLength2}, R:R ${bjConfig.rnr})`,
-      `• <b>Стратегия 3:</b> KEA-30m (Kalman + ER ≥${keaConfig.erImpulseThreshold.toFixed(2)} + VWAP Z ±${keaConfig.zScoreEntry.toFixed(1)})`,
+      `🪙 Актив: <b>${pairLabel}</b> · <code>$${priceStr}</code>`,
+      `⏱ Таймфрейм: <b>${timeframe}</b>`,
     ].join('\n');
 
     const res = await sendTelegramAlert(telegramConfig, testMessage);
@@ -1346,15 +1342,11 @@ export default function App() {
     setTelegramFeedback(null);
 
     const pairLabel = getAssetPairLabel(symbol);
-    const exchangeName = getAssetExchangeName(symbol).toUpperCase();
     const summaryMsg = [
-      `📊 <b>Сводка ${pairLabel}</b>`,
+      `📊 <b>${pairLabel} · ${timeframe}</b>`,
       '',
-      `💰 <b>Цена:</b> $${formatCryptoPrice(spotTicker.price || latestCandle.close, symbol)}`,
-      `⏱ <b>Таймфрейм:</b> ${timeframe} (${exchangeName})`,
-      `📈 <b>RSI (${strategyConfig.rsiPeriod}):</b> ${latestInd.rsi.toFixed(2)}`,
-      `📉 <b>Боллинджер %B:</b> ${(latestInd.bbPercentB * 100).toFixed(1)}%`,
-      `🔔 <b>Последние сигналы (все активы):</b> ${allSignals.length}`,
+      `💵 Цена: <code>$${formatCryptoPrice(spotTicker.price || latestCandle.close, symbol)}</code>`,
+      `📈 RSI:  <b>${latestInd.rsi.toFixed(1)}</b> · BB %B: <b>${(latestInd.bbPercentB * 100).toFixed(0)}%</b>`,
     ].join('\n');
 
     const res = await sendTelegramAlert(telegramConfig, summaryMsg);

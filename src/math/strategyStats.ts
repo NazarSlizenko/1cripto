@@ -1142,33 +1142,31 @@ export function formatTelegramStrategyStatsReport(stats: StrategyPairStats): str
     });
     const reasonLabel =
       t.exitReason === 'TP' ? 'TP' : t.exitReason === 'SL' ? 'SL' : 'Сигнал';
-    return `${icon} <code>${dateStr}</code> · <b>${t.direction}</b> · $${formatCryptoPrice(
-      t.entryPrice,
-      stats.symbol
-    )} → $${formatCryptoPrice(t.exitPrice, stats.symbol)} (<b>${sign}${t.pnlPercent.toFixed(
+    return `${icon} <code>${dateStr}</code> ${t.direction} <b>${sign}${t.pnlPercent.toFixed(
       2
-    )}%</b> · ${reasonLabel})`;
+    )}%</b> · ${reasonLabel}`;
   });
 
   const periodLabel = formatStatsPeriodLabel(stats.periodStartTimestamp, stats.periodEndTimestamp);
+  const stratShort =
+    stats.strategyId === 'rsi_bb'
+      ? 'RSI+BB'
+      : stats.strategyId === 'bj_bot'
+      ? 'Bj Bot'
+      : 'KEA-30m';
 
   return [
-    `📊 <b>СТАТИСТИКА УСПЕШНОСТИ СДЕЛОК (30 МИН)</b>`,
+    `📊 <b>${getAssetPairLabel(stats.symbol)} · ${stratShort} (${stats.timeframe})</b>`,
+    ...(periodLabel ? [`📅 <i>${periodLabel}</i>`] : []),
     ``,
-    `🪙 <b>Актив:</b> ${getAssetPairLabel(stats.symbol)} (${stats.coinName})`,
-    `⚙️ <b>Стратегия:</b> ${stats.strategyTitle}`,
-    `⏱ <b>Интервал:</b> ${stats.timeframe}${periodLabel ? ` · 📅 <b>Период:</b> ${periodLabel}` : ''}`,
-    ``,
-    `${winEmoji} <b>Успешность (Win Rate):</b> <b>${stats.winRate.toFixed(1)}%</b>`,
-    `📈 <b>Всего сделок:</b> ${stats.totalTrades} (✅ Успешных: <b>${stats.winningTrades}</b> | ❌ Убыточных: <b>${stats.losingTrades}</b>)`,
-    `💰 <b>Суммарный результат (PnL):</b> <b>${pnlSign}${stats.totalPnlPercent.toFixed(2)}%</b>`,
-    `⚖️ <b>Профит-фактор:</b> ${stats.profitFactor.toFixed(2)}`,
-    `🟢 <b>Средний профит:</b> +${stats.avgWinPercent.toFixed(2)}% (Лучшая: +${stats.bestTradePercent.toFixed(2)}%)`,
-    `🔴 <b>Средний убыток:</b> ${stats.avgLossPercent.toFixed(2)}% (Худшая: ${stats.worstTradePercent.toFixed(2)}%)`,
+    `${winEmoji} Win Rate: <b>${stats.winRate.toFixed(1)}%</b> (${stats.winningTrades}W / ${stats.losingTrades}L)`,
+    `💰 PnL: <b>${pnlSign}${stats.totalPnlPercent.toFixed(2)}%</b> · PF: <b>${stats.profitFactor.toFixed(2)}</b>`,
+    `📈 Профит ср: <b>+${stats.avgWinPercent.toFixed(2)}%</b> · макс +${stats.bestTradePercent.toFixed(2)}%`,
+    `📉 Убыток ср: <b>${stats.avgLossPercent.toFixed(2)}%</b> · макс ${stats.worstTradePercent.toFixed(2)}%`,
     ``,
     recentLines.length > 0
-      ? `🕒 <b>Последние завершенные сделки (30м):</b>\n${recentLines.join('\n')}`
-      : `ℹ️ На текущем участке нет завершенных сделок.`,
+      ? `🕒 <b>Последние сделки:</b>\n${recentLines.join('\n')}`
+      : `ℹ️ Завершённых сделок пока нет.`,
   ].join('\n');
 }
 
@@ -1193,32 +1191,26 @@ export function formatTelegramBothStrategiesReport(
   );
 
   const lines = [
-    `⚖️ <b>СРАВНЕНИЕ СТРАТЕГИЙ — ${getAssetPairLabel(rsiStats.symbol)} (30 МИН)</b>`,
-    ...(periodLabel ? [`📅 <b>Период расчета:</b> ${periodLabel}`] : []),
+    `⚖️ <b>${getAssetPairLabel(rsiStats.symbol)} · Сравнение (30m)</b>`,
+    ...(periodLabel ? [`📅 <i>${periodLabel}</i>`] : []),
     ``,
-    `1️⃣ <b>RSI + Полосы Боллинджера:</b>`,
-    `• Win Rate: <b>${rsiStats.winRate.toFixed(1)}%</b> (${rsiStats.winningTrades}W / ${rsiStats.losingTrades}L из ${rsiStats.totalTrades})`,
-    `• Суммарный PnL: <b>${rsiSign}${rsiStats.totalPnlPercent.toFixed(2)}%</b> · PF: ${rsiStats.profitFactor.toFixed(2)}`,
-    `• Ср. профит / убыток: +${rsiStats.avgWinPercent.toFixed(2)}% / ${rsiStats.avgLossPercent.toFixed(2)}%`,
+    `<b>RSI+BB</b> · WR <b>${rsiStats.winRate.toFixed(1)}%</b> (${rsiStats.winningTrades}W/${rsiStats.losingTrades}L)`,
+    `   PnL <b>${rsiSign}${rsiStats.totalPnlPercent.toFixed(2)}%</b> · PF ${rsiStats.profitFactor.toFixed(2)}`,
     ``,
-    `2️⃣ <b>Bj Bot (3Commas Bot):</b>`,
-    `• Win Rate: <b>${bjStats.winRate.toFixed(1)}%</b> (${bjStats.winningTrades}W / ${bjStats.losingTrades}L из ${bjStats.totalTrades})`,
-    `• Суммарный PnL: <b>${bjSign}${bjStats.totalPnlPercent.toFixed(2)}%</b> · PF: ${bjStats.profitFactor.toFixed(2)}`,
-    `• Ср. профит / убыток: +${bjStats.avgWinPercent.toFixed(2)}% / ${bjStats.avgLossPercent.toFixed(2)}%`,
+    `<b>Bj Bot</b> · WR <b>${bjStats.winRate.toFixed(1)}%</b> (${bjStats.winningTrades}W/${bjStats.losingTrades}L)`,
+    `   PnL <b>${bjSign}${bjStats.totalPnlPercent.toFixed(2)}%</b> · PF ${bjStats.profitFactor.toFixed(2)}`,
   ];
 
   if (keaStats) {
     const keaSign = keaStats.totalPnlPercent >= 0 ? '+' : '';
     lines.push(
       ``,
-      `3️⃣ <b>KEA-30m (Kalman-Entropy Alpha):</b>`,
-      `• Win Rate: <b>${keaStats.winRate.toFixed(1)}%</b> (${keaStats.winningTrades}W / ${keaStats.losingTrades}L из ${keaStats.totalTrades})`,
-      `• Суммарный PnL: <b>${keaSign}${keaStats.totalPnlPercent.toFixed(2)}%</b> · PF: ${keaStats.profitFactor.toFixed(2)}`,
-      `• Ср. профит / убыток: +${keaStats.avgWinPercent.toFixed(2)}% / ${keaStats.avgLossPercent.toFixed(2)}%`
+      `<b>KEA-30m</b> · WR <b>${keaStats.winRate.toFixed(1)}%</b> (${keaStats.winningTrades}W/${keaStats.losingTrades}L)`,
+      `   PnL <b>${keaSign}${keaStats.totalPnlPercent.toFixed(2)}%</b> · PF ${keaStats.profitFactor.toFixed(2)}`
     );
   }
 
-  lines.push(``, `🏆 <b>Лидер по статистике (30м):</b> ${leader.strategyTitle}`);
+  lines.push(``, `🏆 Лидер: <b>${leader.strategyTitle}</b>`);
   return lines.join('\n');
 }
 
@@ -1233,18 +1225,16 @@ export function formatTelegramAllCoinsSummary(
   const lines = rows.map(({ rsi, bj, kea }) => {
     const rPnl = `${rsi.totalPnlPercent >= 0 ? '+' : ''}${rsi.totalPnlPercent.toFixed(1)}%`;
     const bPnl = `${bj.totalPnlPercent >= 0 ? '+' : ''}${bj.totalPnlPercent.toFixed(1)}%`;
-    const kLine = kea
-      ? `\n   3️⃣ KEA-30m: <b>${kea.winRate.toFixed(0)}%</b> (${kea.winningTrades}/${kea.totalTrades}, ${kea.totalPnlPercent >= 0 ? '+' : ''}${kea.totalPnlPercent.toFixed(1)}%)`
+    const kPart = kea
+      ? ` · KEA <b>${kea.winRate.toFixed(0)}%</b> (${kea.totalPnlPercent >= 0 ? '+' : ''}${kea.totalPnlPercent.toFixed(1)}%)`
       : '';
-    return `• <b>${getAssetPairLabel(rsi.symbol)}</b>\n   1️⃣ RSI+BB: <b>${rsi.winRate.toFixed(0)}%</b> (${rsi.winningTrades}/${rsi.totalTrades}, ${rPnl})\n   2️⃣ Bj Bot: <b>${bj.winRate.toFixed(0)}%</b> (${bj.winningTrades}/${bj.totalTrades}, ${bPnl})${kLine}`;
+    return `• <b>${getAssetPairLabel(rsi.symbol)}</b>\n  RSI <b>${rsi.winRate.toFixed(0)}%</b> (${rPnl}) · Bj <b>${bj.winRate.toFixed(0)}%</b> (${bPnl})${kPart}`;
   });
 
   return [
-    `📋 <b>СВОДКА УСПЕШНОСТИ ПО ВСЕМ АКТИВАМ (30 МИН)</b>`,
-    ...(periodLabel ? [`📅 <i>Период: ${periodLabel}</i>`] : []),
+    `📋 <b>Сводка · 30m</b>`,
+    ...(periodLabel ? [`📅 <i>${periodLabel}</i>`] : []),
     ``,
     ...lines,
-    ``,
-    `👇 <i>Выберите конкретный актив ниже для детального отчета:</i>`,
   ].join('\n');
 }

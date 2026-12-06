@@ -10,7 +10,6 @@ import {
   CryptoSymbol,
   ExchangeId,
   formatCryptoPrice,
-  getAssetExchangeName,
   getAssetPairLabel,
   Indicators,
   KeaConfig,
@@ -256,41 +255,30 @@ export function detectRsiBbSignals(
 }
 
 export function formatConfluenceBadge(score?: 1 | 2 | 3): string {
-  if (score === 3) return '🔥🔥🔥 3/3 (Сильный)';
-  if (score === 2) return '⚡⚡ 2/3 (Средний)';
-  return '⚪ 1/3 (Базовый)';
-}
-
-function formatTrend4hLine(trend4h?: 'BULLISH' | 'BEARISH' | 'NEUTRAL'): string {
-  if (trend4h === 'BULLISH') return '🟢 4h EMA200: Бычий тренд';
-  if (trend4h === 'BEARISH') return '🔴 4h EMA200: Медвежий тренд';
-  return '⚪ 4h EMA200: Нейтрально';
+  if (score === 3) return '🔥 3/3';
+  if (score === 2) return '⚡ 2/3';
+  return '⚪ 1/3';
 }
 
 export function formatSignalTelegramMessage(
   signal: StrategySignalEvent,
-  exchange: string,
-  config: RsiBbStrategyConfig,
-  bjConfig?: BjBotConfig
+  _exchange: string,
+  _config: RsiBbStrategyConfig,
+  _bjConfig?: BjBotConfig
 ): string {
-  const dateStr = new Date(signal.candleTimestamp).toLocaleString('ru-RU', {
-    hour: '2-digit',
-    minute: '2-digit',
-    day: '2-digit',
-    month: '2-digit',
-  });
-  const exLabel =
-    signal.symbol
-      ? getAssetExchangeName(signal.symbol).toUpperCase()
-      : exchange
-      ? exchange.toUpperCase()
-      : 'BINANCE';
   const pairLabel = getAssetPairLabel(signal.symbol);
   const basePrice = signal.entryPrice || signal.price;
   const formatLevelPct = (lvl: number): string => {
     if (!basePrice || basePrice <= 0) return '';
     const pct = ((lvl - basePrice) / basePrice) * 100;
     return ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
+  };
+  const formatRR = (): string => {
+    if (!basePrice || !signal.targetPrice || !signal.stopPrice) return '';
+    const reward = Math.abs(signal.targetPrice - basePrice);
+    const risk = Math.abs(basePrice - signal.stopPrice);
+    if (risk <= 0 || reward <= 0) return '';
+    return `⚖️ R:R:   <code>1 : ${(reward / risk).toFixed(2)}</code>`;
   };
 
   if (signal.type === 'BREAKEVEN') {
@@ -299,32 +287,24 @@ export function formatSignalTelegramMessage(
     const dirLabel = isShort ? 'SHORT' : 'LONG';
     const bePrice = signal.entryPrice || signal.price;
     return [
-      `🛡 <b>БЕЗУБЫТОК (+50% до TP) — ${pairLabel} ${dirLabel}</b>`,
+      `🛡 <b>БЕЗУБЫТОК · ${pairLabel} ${dirLabel}</b>`,
+      `<i>Пройдено +50% к цели — перенесите SL в ноль</i>`,
       '',
-      `${signal.baseAsset} ${dirLabel} прошёл полпути к цели TP — <b>можно перенести Stop Loss в безубыток</b> (<code>$${formatCryptoPrice(bePrice, signal.symbol)}</code>).`,
-      '',
-      `💰 <b>Текущая цена:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
+      `🛡 SL → <code>$${formatCryptoPrice(bePrice, signal.symbol)}</code>`,
+      `💵 Цена: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
       signal.targetPrice
-        ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}`
+        ? `🎯 TP:   <code>$${formatCryptoPrice(signal.targetPrice, signal.symbol)}</code>`
         : '',
-      `⏱ <b>Таймфрейм:</b> ${signal.timeframe} (${exLabel})`,
-      `🕒 <i>Свеча: ${dateStr}</i>`,
     ]
       .filter(Boolean)
       .join('\n');
   }
 
-  const scoreLine = `💎 <b>Сила сигнала:</b> ${formatConfluenceBadge(signal.confluenceScore)}`;
-  const trendLine = `🧭 ${formatTrend4hLine(signal.trend4h)}`;
-  const volLine =
-    signal.volumeRatio !== undefined
-      ? `📊 <b>Объем / Канал BBW:</b> ×${signal.volumeRatio.toFixed(1)} от ср.20${
-          signal.bbWidth !== undefined ? ` · Ширина ${signal.bbWidth.toFixed(1)}%` : ''
-        }`
-      : '';
+  const scoreBadge = formatConfluenceBadge(signal.confluenceScore);
 
   if (signal.strategyName === 'KEA-30m') {
     const isExit = signal.type === 'KEA EXIT';
+    const isShort = signal.type === 'KEA SHORT';
     const isShortExit =
       isExit &&
       signal.targetPrice !== undefined &&
@@ -337,51 +317,38 @@ export function formatSignalTelegramMessage(
           : ((signal.price - signal.entryPrice) / signal.entryPrice) * 100
         : null;
 
-    const titleMap: Record<string, string> = {
-      'KEA LONG': `🟣 <b>KEA-30m · ${pairLabel} — LONG</b>`,
-      'KEA SHORT': `🩷 <b>KEA-30m · ${pairLabel} — SHORT</b>`,
-      'KEA EXIT': `🟡 <b>KEA-30m · ${pairLabel} — EXIT (Закрытие)</b>`,
-    };
-    const header = titleMap[signal.type] || `<b>KEA-30m ${pairLabel} — ${signal.type}</b>`;
-    const modeLabel =
-      signal.keaMode === 'Z_REVERT'
-        ? 'Возврат к 24h VWAP'
-        : 'Импульс / Откат Калмана';
-    const quantMetrics =
-      signal.erValue !== undefined && signal.zScore !== undefined
-        ? `📐 <b>Тренд ER:</b> ${signal.erValue.toFixed(2)} · <b>Откл. VWAP (Z):</b> ${
-            signal.zScore >= 0 ? '+' : ''
-          }${signal.zScore.toFixed(2)}σ`
-        : '';
+    if (isExit) {
+      const exitIcon = realizedPnlPct !== null ? (realizedPnlPct >= 0 ? '✅' : '❌') : '🟡';
+      const dirText = isShortExit ? 'SHORT' : 'LONG';
+      return [
+        `${exitIcon} <b>ЗАКРЫТИЕ ${dirText} · ${pairLabel}</b>`,
+        `<i>KEA-30m · ${signal.timeframe}</i>`,
+        '',
+        signal.entryPrice
+          ? `📥 Вход:  <code>$${formatCryptoPrice(signal.entryPrice, signal.symbol)}</code>`
+          : '',
+        `📤 Выход: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
+        realizedPnlPct !== null
+          ? `💰 Итог:  <b>${realizedPnlPct >= 0 ? '+' : ''}${realizedPnlPct.toFixed(2)}%</b>`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
 
+    const header = isShort ? `🔴 <b>SHORT · ${pairLabel}</b>` : `🟢 <b>LONG · ${pairLabel}</b>`;
     return [
       header,
-      scoreLine,
+      `<i>KEA-30m · ${signal.timeframe} · ${scoreBadge}</i>`,
       '',
-      `📌 <b>Актив:</b> ${pairLabel} · ${signal.timeframe} (${exLabel})`,
-      `🧠 <b>Режим:</b> ${modeLabel}`,
-      isExit
-        ? `💰 <b>Цена выхода:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`
-        : `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
-      isExit && signal.entryPrice
-        ? `📌 <b>Цена входа была:</b> $${formatCryptoPrice(signal.entryPrice, signal.symbol)}`
+      `💵 Вход: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
+      signal.targetPrice
+        ? `🎯 TP:   <code>$${formatCryptoPrice(signal.targetPrice, signal.symbol)}</code>${formatLevelPct(signal.targetPrice)}`
         : '',
-      realizedPnlPct !== null
-        ? `${realizedPnlPct >= 0 ? '✅' : '❌'} <b>Итог сделки:</b> <b>${
-            realizedPnlPct >= 0 ? '+' : ''
-          }${realizedPnlPct.toFixed(2)}%</b>`
+      signal.stopPrice
+        ? `🛑 SL:   <code>$${formatCryptoPrice(signal.stopPrice, signal.symbol)}</code>${formatLevelPct(signal.stopPrice)}`
         : '',
-      !isExit && signal.targetPrice
-        ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}${formatLevelPct(signal.targetPrice)}`
-        : '',
-      !isExit && signal.stopPrice
-        ? `🛑 <b>Stop Loss:</b> $${formatCryptoPrice(signal.stopPrice, signal.symbol)}${formatLevelPct(signal.stopPrice)}`
-        : '',
-      '',
-      quantMetrics,
-      trendLine,
-      volLine,
-      `🕒 <i>Свеча: ${dateStr}</i>`,
+      formatRR(),
     ]
       .filter(Boolean)
       .join('\n');
@@ -389,6 +356,7 @@ export function formatSignalTelegramMessage(
 
   if (signal.strategyName === 'Bj Bot') {
     const isExit = signal.type === 'L EXIT' || signal.type === 'S EXIT';
+    const isShort = signal.type === 'SHORT';
     const isShortExit = signal.type === 'S EXIT';
     const realizedPnlPct =
       isExit && signal.entryPrice && signal.entryPrice > 0
@@ -397,84 +365,67 @@ export function formatSignalTelegramMessage(
           : ((signal.price - signal.entryPrice) / signal.entryPrice) * 100
         : null;
 
-    const titleMap: Record<string, string> = {
-      LONG: `🔵 <b>BJ BOT · ${pairLabel} — LONG</b>`,
-      SHORT: `🟠 <b>BJ BOT · ${pairLabel} — SHORT</b>`,
-      'L EXIT': `🟣 <b>BJ BOT · ${pairLabel} — L EXIT (Закрытие LONG)</b>`,
-      'S EXIT': `🟡 <b>BJ BOT · ${pairLabel} — S EXIT (Закрытие SHORT)</b>`,
-    };
-    const header = titleMap[signal.type] || `<b>BJ BOT ${pairLabel} — ${signal.type}</b>`;
+    if (isExit) {
+      const exitIcon = realizedPnlPct !== null ? (realizedPnlPct >= 0 ? '✅' : '❌') : '🟡';
+      const dirText = isShortExit ? 'SHORT' : 'LONG';
+      return [
+        `${exitIcon} <b>ЗАКРЫТИЕ ${dirText} · ${pairLabel}</b>`,
+        `<i>Bj Bot · ${signal.timeframe}</i>`,
+        '',
+        signal.entryPrice
+          ? `📥 Вход:  <code>$${formatCryptoPrice(signal.entryPrice, signal.symbol)}</code>`
+          : '',
+        `📤 Выход: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
+        realizedPnlPct !== null
+          ? `💰 Итог:  <b>${realizedPnlPct >= 0 ? '+' : ''}${realizedPnlPct.toFixed(2)}%</b>`
+          : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+    }
 
-    const maInfo = bjConfig
-      ? `${bjConfig.maType1}(${bjConfig.maLength1}) × ${bjConfig.maType2}(${bjConfig.maLength2})`
-      : 'MA1 × MA2';
-
+    const header = isShort ? `🔴 <b>SHORT · ${pairLabel}</b>` : `🟢 <b>LONG · ${pairLabel}</b>`;
     return [
       header,
-      scoreLine,
+      `<i>Bj Bot · ${signal.timeframe} · ${scoreBadge}</i>`,
       '',
-      `📌 <b>Актив:</b> ${pairLabel} · ${signal.timeframe} (${exLabel})`,
-      isExit
-        ? `💰 <b>Цена выхода:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`
-        : `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
-      isExit && signal.entryPrice
-        ? `📌 <b>Цена входа была:</b> $${formatCryptoPrice(signal.entryPrice, signal.symbol)}`
+      `💵 Вход: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
+      signal.targetPrice
+        ? `🎯 TP:   <code>$${formatCryptoPrice(signal.targetPrice, signal.symbol)}</code>${formatLevelPct(signal.targetPrice)}`
         : '',
-      realizedPnlPct !== null
-        ? `${realizedPnlPct >= 0 ? '✅' : '❌'} <b>Итог сделки:</b> <b>${
-            realizedPnlPct >= 0 ? '+' : ''
-          }${realizedPnlPct.toFixed(2)}%</b>`
+      signal.stopPrice
+        ? `🛑 SL:   <code>$${formatCryptoPrice(signal.stopPrice, signal.symbol)}</code>${formatLevelPct(signal.stopPrice)}`
         : '',
-      !isExit && signal.targetPrice
-        ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}${formatLevelPct(signal.targetPrice)}`
-        : '',
-      !isExit && signal.stopPrice
-        ? `🛑 <b>Stop Loss:</b> $${formatCryptoPrice(signal.stopPrice, signal.symbol)}${formatLevelPct(signal.stopPrice)}`
-        : '',
-      '',
-      trendLine,
-      volLine,
-      `⚙️ <b>Параметры:</b> ${maInfo}`,
-      `🕒 <i>Свеча: ${dateStr}</i>`,
+      formatRR(),
     ]
       .filter(Boolean)
       .join('\n');
   }
 
   const isLong = signal.type === 'OVERSOLD_BUY';
-  const header = isLong
-    ? `🟢 <b>RSI + BB · ${pairLabel} — BUY (Отскок)</b>`
-    : `🔴 <b>RSI + BB · ${pairLabel} — SELL (Разворот)</b>`;
+  const header = isLong ? `🟢 <b>LONG · ${pairLabel}</b>` : `🔴 <b>SHORT · ${pairLabel}</b>`;
 
   return [
     header,
-    scoreLine,
+    `<i>RSI+BB · ${signal.timeframe} · ${scoreBadge}</i>`,
     '',
-    `📌 <b>Актив:</b> ${pairLabel} · ${signal.timeframe} (${exLabel})`,
-    `💰 <b>Цена входа:</b> $${formatCryptoPrice(signal.price, signal.symbol)}`,
+    `💵 Вход: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
     signal.targetPrice
-      ? `🎯 <b>Take Profit:</b> $${formatCryptoPrice(signal.targetPrice, signal.symbol)}${formatLevelPct(signal.targetPrice)}`
+      ? `🎯 TP:   <code>$${formatCryptoPrice(signal.targetPrice, signal.symbol)}</code>${formatLevelPct(signal.targetPrice)}`
       : '',
     signal.stopPrice
-      ? `🛑 <b>Stop Loss:</b> $${formatCryptoPrice(signal.stopPrice, signal.symbol)}${formatLevelPct(signal.stopPrice)}`
+      ? `🛑 SL:   <code>$${formatCryptoPrice(signal.stopPrice, signal.symbol)}</code>${formatLevelPct(signal.stopPrice)}`
       : '',
-    `• <b>RSI (${config.rsiPeriod}):</b> ${signal.rsiValue.toFixed(1)} | <b>Канал BB:</b> $${formatCryptoPrice(signal.bbLower, signal.symbol)}–$${formatCryptoPrice(
-      signal.bbUpper,
-      signal.symbol
-    )}`,
-    '',
-    trendLine,
-    volLine,
-    `🕒 <i>Свеча: ${dateStr}</i>`,
+    formatRR(),
   ]
     .filter(Boolean)
     .join('\n');
 }
 
-export const TG_STATS_BUTTON_TEXT = '📊 Статистика (30м)';
-export const TG_TOP_PAIRS_BUTTON_TEXT = '🏆 Топ связок (30м)';
-export const TG_MARKET_STATUS_BUTTON_TEXT = '📡 Статус рынка (4h)';
-export const TG_SETTINGS_BUTTON_TEXT = '⚙️ Фильтр сигналов';
+export const TG_STATS_BUTTON_TEXT = '📊 Статистика';
+export const TG_TOP_PAIRS_BUTTON_TEXT = '🏆 Топ пар';
+export const TG_MARKET_STATUS_BUTTON_TEXT = '📡 Рынок 4h';
+export const TG_SETTINGS_BUTTON_TEXT = '⚙️ Фильтр';
 
 export const DEFAULT_TG_REPLY_KEYBOARD = {
   keyboard: [
@@ -487,67 +438,51 @@ export const DEFAULT_TG_REPLY_KEYBOARD = {
 
 export function buildStatsCoinsInlineKeyboard() {
   const rows: { text: string; callback_data: string }[][] = [];
-  for (let i = 0; i < CRYPTO_ASSETS.length; i += 2) {
-    const pair = CRYPTO_ASSETS.slice(i, i + 2).map((a) => {
-      const icon =
-        a.category === 'commodity' ? '🥇' : a.category === 'index' ? '📈' : '🪙';
-      return {
-        text: `${icon} ${getAssetPairLabel(a.symbol)}`,
+  const cryptoAssets = CRYPTO_ASSETS.filter((a) => !a.category || a.category === 'crypto');
+  const otherAssets = CRYPTO_ASSETS.filter((a) => a.category && a.category !== 'crypto');
+
+  for (let i = 0; i < cryptoAssets.length; i += 3) {
+    rows.push(
+      cryptoAssets.slice(i, i + 3).map((a) => ({
+        text: a.baseAsset,
         callback_data: `stat_coin:${a.symbol}`,
-      };
-    });
-    rows.push(pair);
+      }))
+    );
   }
+
+  for (let i = 0; i < otherAssets.length; i += 4) {
+    rows.push(
+      otherAssets.slice(i, i + 4).map((a) => ({
+        text: a.baseAsset,
+        callback_data: `stat_coin:${a.symbol}`,
+      }))
+    );
+  }
+
   rows.push([
-    {
-      text: '📋 Сводка по всем активам (30м)',
-      callback_data: 'stat_all:summary',
-    },
-  ]);
-  rows.push([
-    {
-      text: '🏆 Топ связок по Win Rate',
-      callback_data: 'tg_top:list',
-    },
-    {
-      text: '📡 Статус 4h',
-      callback_data: 'tg_market:status',
-    },
+    { text: '📋 Сводка', callback_data: 'stat_all:summary' },
+    { text: '🏆 Топ пар', callback_data: 'tg_top:list' },
   ]);
   return { inline_keyboard: rows };
 }
 
 export function buildStatsStrategyInlineKeyboard(symbol: CryptoSymbol) {
-  const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
   return {
     inline_keyboard: [
       [
-        {
-          text: `1️⃣ RSI + Полосы Боллинджера (${asset.baseAsset})`,
-          callback_data: `stat_show:${symbol}:rsi_bb`,
-        },
+        { text: 'RSI+BB', callback_data: `stat_show:${symbol}:rsi_bb` },
+        { text: 'Bj Bot', callback_data: `stat_show:${symbol}:bj_bot` },
+        { text: 'KEA-30m', callback_data: `stat_show:${symbol}:kea_alpha` },
       ],
       [
         {
-          text: `2️⃣ Bj Bot / 3Commas Bot (${asset.baseAsset})`,
-          callback_data: `stat_show:${symbol}:bj_bot`,
-        },
-      ],
-      [
-        {
-          text: `3️⃣ KEA-30m Kalman-Entropy (${asset.baseAsset})`,
-          callback_data: `stat_show:${symbol}:kea_alpha`,
-        },
-      ],
-      [
-        {
-          text: `⚖️ Сравнить все 3 стратегии (${asset.baseAsset})`,
+          text: '⚖️ Сравнить все 3',
           callback_data: `stat_show:${symbol}:both`,
         },
       ],
       [
         {
-          text: '⬅️ Выбрать другую валюту',
+          text: '‹ Все активы',
           callback_data: 'stat_menu:coins',
         },
       ],
@@ -559,30 +494,29 @@ export function buildStatsResultInlineKeyboard(
   symbol: CryptoSymbol,
   activeMode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
 ) {
-  const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
   const switchRow: { text: string; callback_data: string }[] = [];
 
   if (activeMode !== 'rsi_bb') {
     switchRow.push({
-      text: '1️⃣ RSI+BB',
+      text: 'RSI+BB',
       callback_data: `stat_show:${symbol}:rsi_bb`,
     });
   }
   if (activeMode !== 'bj_bot') {
     switchRow.push({
-      text: '2️⃣ Bj Bot',
+      text: 'Bj Bot',
       callback_data: `stat_show:${symbol}:bj_bot`,
     });
   }
   if (activeMode !== 'kea_alpha') {
     switchRow.push({
-      text: '3️⃣ KEA-30m',
+      text: 'KEA-30m',
       callback_data: `stat_show:${symbol}:kea_alpha`,
     });
   }
   if (activeMode !== 'both') {
     switchRow.push({
-      text: '⚖️ Все 3',
+      text: 'Все 3',
       callback_data: `stat_show:${symbol}:both`,
     });
   }
@@ -592,11 +526,11 @@ export function buildStatsResultInlineKeyboard(
       switchRow,
       [
         {
-          text: `🔄 Обновить (${asset.baseAsset} 30м)`,
+          text: '🔄 Обновить',
           callback_data: `stat_show:${symbol}:${activeMode}`,
         },
         {
-          text: '🪙 Другая валюта',
+          text: '‹ Активы',
           callback_data: 'stat_menu:coins',
         },
       ],
@@ -611,27 +545,27 @@ export function buildFilterSettingsInlineKeyboard(tgConfig: TelegramConfig) {
     inline_keyboard: [
       [
         {
-          text: `${minScore === 1 ? '✅ ' : ''}⚪ Все (1/3+)`,
+          text: `${minScore === 1 ? '✅ ' : ''}Все 1/3+`,
           callback_data: 'tg_filter:score:1',
         },
         {
-          text: `${minScore === 2 ? '✅ ' : ''}⚡ От 2/3`,
+          text: `${minScore === 2 ? '✅ ' : ''}От 2/3`,
           callback_data: 'tg_filter:score:2',
         },
         {
-          text: `${minScore === 3 ? '✅ ' : ''}🔥 Только 3/3`,
+          text: `${minScore === 3 ? '✅ ' : ''}Только 3/3`,
           callback_data: 'tg_filter:score:3',
         },
       ],
       [
         {
-          text: `${notifyBe ? '🛡 Безубыток +50%: ВКЛ' : '🛡 Безубыток +50%: ВЫКЛ'}`,
+          text: `🛡 Безубыток: ${notifyBe ? 'ВКЛ' : 'ВЫКЛ'}`,
           callback_data: 'tg_filter:toggle_be',
         },
       ],
       [
         {
-          text: '📊 Открыть статистику',
+          text: '‹ Статистика',
           callback_data: 'stat_menu:coins',
         },
       ],
@@ -641,39 +575,24 @@ export function buildFilterSettingsInlineKeyboard(tgConfig: TelegramConfig) {
 
 function formatFilterSettingsMessage(
   tgConfig: TelegramConfig,
-  strategyConfig: RsiBbStrategyConfig,
-  bjConfig: BjBotConfig
+  _strategyConfig: RsiBbStrategyConfig,
+  _bjConfig: BjBotConfig
 ): string {
   const minScore = tgConfig.minConfluenceScore ?? 1;
   const scoreDesc =
     minScore === 3
-      ? '🔥🔥🔥 Только сильные (3/3)'
+      ? '🔥 Только сильные (3/3)'
       : minScore === 2
-      ? '⚡⚡ Средние и сильные (2/3 и 3/3)'
-      : '⚪ Все сигналы (1/3, 2/3, 3/3)';
+      ? '⚡ Средние и сильные (2/3+)'
+      : '⚪ Все сигналы (1/3+)';
 
   return [
-    '⚙️ <b>НАСТРОЙКИ ФИЛЬТРОВ И УВЕДОМЛЕНИЙ</b>',
+    '⚙️ <b>Фильтр сигналов</b>',
     '',
-    `🎯 <b>Порог отправки в Telegram:</b> ${scoreDesc}`,
-    `🛡 <b>Алерты безубытка (+50% до TP):</b> ${
-      (tgConfig.notifyBreakeven ?? true) ? '✅ Включены' : '❌ Выключены'
-    }`,
+    `🎯 <b>Сила входа:</b> ${scoreDesc}`,
+    `🛡 <b>Безубыток (+50%):</b> ${(tgConfig.notifyBreakeven ?? true) ? 'Вкл' : 'Выкл'}`,
     '',
-    '🧠 <b>Активные фильтры стратегий:</b>',
-    `• 4h EMA 200 (RSI+BB / Bj Bot): ${
-      (strategyConfig.use4hTrendFilter ?? true) || (bjConfig.use4hTrendFilter ?? true)
-        ? '✅ Вкл'
-        : '❌ Выкл'
-    }`,
-    `• Разворотная свеча RSI+BB (без спама): ${
-      (strategyConfig.requireReversalCandle ?? true) ? '✅ Вкл' : '❌ Выкл'
-    }`,
-    `• Анти-флэт Bj Bot (BBW ≥ ${(bjConfig.minBbWidth ?? 1.5).toFixed(1)}%): ${
-      (bjConfig.useFlatFilter ?? true) ? '✅ Вкл' : '❌ Выкл'
-    }`,
-    '',
-    '<i>Нажмите кнопку ниже, чтобы изменить фильтр мгновенно:</i>',
+    '<i>Нажмите кнопку ниже для переключения:</i>',
   ].join('\n');
 }
 
@@ -730,14 +649,14 @@ export async function sendTelegramStatsInteractiveMenu(
 ): Promise<{ ok: boolean; error?: string }> {
   await sendTelegramAlert(
     config,
-    '🧭 <b>Панель управления QuantCrypto обновлена:</b> внизу закреплены 4 быстрые кнопки (Статистика, Топ связок, Статус 4h, Фильтр).',
+    '🧭 <b>Панель бота обновлена</b> — используйте быстрые кнопки внизу.',
     DEFAULT_TG_REPLY_KEYBOARD
   );
 
   const menuText = [
-    '📊 <b>СТАТИСТИКА УСПЕШНОСТИ СДЕЛОК (30 МИН)</b>',
+    '📊 <b>Статистика · 30m</b>',
     '',
-    'Выберите криптовалюту ниже, чтобы посмотреть процент успешных сделок (Win Rate), PnL и историю сделок по каждой стратегии:',
+    'Выберите актив:',
   ].join('\n');
 
   return sendTelegramAlert(config, menuText, buildStatsCoinsInlineKeyboard());
@@ -928,30 +847,28 @@ async function buildTopPairsMessageAndKeyboard(
               ? 'Bj Bot'
               : 'KEA-30m';
           const pnlSign = st.totalPnlPercent >= 0 ? '+' : '';
-          return `${medal} <b>${getAssetPairLabel(st.symbol)} · ${stratShort}</b>\n   Win Rate: <b>${st.winRate.toFixed(
+          return `${medal} <b>${getAssetPairLabel(st.symbol)} · ${stratShort}</b>\n   WR <b>${st.winRate.toFixed(
             1
-          )}%</b> (${st.winningTrades}W/${st.losingTrades}L) · PnL: <b>${pnlSign}${st.totalPnlPercent.toFixed(
+          )}%</b> (${st.winningTrades}W/${st.losingTrades}L) · <b>${pnlSign}${st.totalPnlPercent.toFixed(
             2
           )}%</b> · PF ${st.profitFactor.toFixed(2)}`;
         })
-      : ['ℹ️ Пока нет завершенных 30m сделок для построения рейтинга.'];
+      : ['ℹ️ Пока нет завершённых сделок.'];
 
   const html = [
-    '🏆 <b>ТОП СВЯЗОК ПО УСПЕШНОСТИ (30 МИН)</b>',
+    '🏆 <b>Топ пар · 30m</b>',
     '',
     ...lines,
-    '',
-    '👇 <i>Откройте детальный разбор лидеров кнопками ниже:</i>',
   ].join('\n');
 
   const quickButtons = top5.slice(0, 4).map((st) => ({
-    text: `${st.baseAsset} (${
+    text: `${st.baseAsset} · ${
       st.strategyId === 'rsi_bb'
         ? 'RSI+BB'
         : st.strategyId === 'bj_bot'
         ? 'BjBot'
-        : 'KEA-30m'
-    })`,
+        : 'KEA'
+    }`,
     callback_data: `stat_show:${st.symbol}:${st.strategyId}`,
   }));
 
@@ -960,8 +877,8 @@ async function buildTopPairsMessageAndKeyboard(
     inlineRows.push(quickButtons.slice(i, i + 2));
   }
   inlineRows.push([
-    { text: '🔄 Обновить рейтинг', callback_data: 'tg_top:list' },
-    { text: '🪙 Все активы', callback_data: 'stat_menu:coins' },
+    { text: '🔄 Обновить', callback_data: 'tg_top:list' },
+    { text: '‹ Активы', callback_data: 'stat_menu:coins' },
   ]);
 
   return { html, keyboard: { inline_keyboard: inlineRows } };
@@ -983,21 +900,19 @@ async function buildMarketOverviewMessageAndKeyboard(
     const tIcon =
       row.trend4h.trend === 'BULLISH' ? '🟢' : row.trend4h.trend === 'BEARISH' ? '🔴' : '⚪';
     const distSign = row.trend4h.distancePercent >= 0 ? '+' : '';
-    const flatLabel = row.bbWidth30m < minBb ? '💤 Флэт' : `BBW ${row.bbWidth30m.toFixed(1)}%`;
-    return `${tIcon} <b>${getAssetPairLabel(row.symbol)}</b> · $${formatCryptoPrice(
+    const flatBadge = row.bbWidth30m < minBb ? ' 💤' : '';
+    return `${tIcon} <b>${getAssetPairLabel(row.symbol)}</b> <code>$${formatCryptoPrice(
       row.price,
       row.symbol
-    )}\n   4h EMA200: <b>${distSign}${row.trend4h.distancePercent.toFixed(
-      1
-    )}%</b> · RSI(30м): <b>${row.rsi30m.toFixed(0)}</b> · ${flatLabel}`;
+    )}</code> · 4h ${distSign}${row.trend4h.distancePercent.toFixed(1)}% · RSI ${row.rsi30m.toFixed(
+      0
+    )}${flatBadge}`;
   });
 
   const html = [
-    '📡 <b>СТАТУС РЫНКА (4h EMA 200 + 30м RSI)</b>',
+    '📡 <b>Рынок 4h + 30m RSI</b>',
     '',
     ...lines,
-    '',
-    `<i>Порог флэта для Bj Bot: BBW &lt; ${minBb.toFixed(1)}%</i>`,
   ].join('\n');
 
   return {
@@ -1005,8 +920,8 @@ async function buildMarketOverviewMessageAndKeyboard(
     keyboard: {
       inline_keyboard: [
         [
-          { text: '🔄 Обновить срез 4h', callback_data: 'tg_market:status' },
-          { text: '🏆 Топ связок', callback_data: 'tg_top:list' },
+          { text: '🔄 Обновить', callback_data: 'tg_market:status' },
+          { text: '🏆 Топ пар', callback_data: 'tg_top:list' },
         ],
       ],
     },
@@ -1046,9 +961,9 @@ export async function processTelegramBotUpdate(
 
     if (data === 'stat_menu:coins') {
       const menuText = [
-        '📊 <b>СТАТИСТИКА УСПЕШНОСТИ СДЕЛОК (30 МИН)</b>',
+        '📊 <b>Статистика · 30m</b>',
         '',
-        'Выберите криптовалюту ниже для расчета статистики по всем 3 стратегиям:',
+        'Выберите актив:',
       ].join('\n');
       await editOrSendTelegramMessage(
         token,
@@ -1064,10 +979,9 @@ export async function processTelegramBotUpdate(
       const sym = data.replace('stat_coin:', '') as CryptoSymbol;
       const asset = CRYPTO_ASSETS.find((a) => a.symbol === sym) || CRYPTO_ASSETS[0];
       const text = [
-        `🪙 <b>Выбран актив: ${getAssetPairLabel(asset.symbol)} (${asset.name})</b>`,
-        `⏱ <b>Интервал расчета:</b> 30 мин`,
+        `📊 <b>${getAssetPairLabel(asset.symbol)}</b> · <i>${asset.name}</i>`,
         '',
-        'Выберите стратегию для просмотра статистики:',
+        'Выберите стратегию:',
       ].join('\n');
       await editOrSendTelegramMessage(
         token,
@@ -1283,13 +1197,13 @@ export async function processTelegramBotUpdate(
 
     if (text.startsWith('/start') || text.startsWith('/menu') || text.startsWith('/help')) {
       const welcome = [
-        '👋 <b>Добро пожаловать в QuantCrypto Бот!</b>',
+        '👋 <b>QuantCrypto Bot</b>',
         '',
-        'Доступны быстрые команды в нижней панели:',
-        '• <b>📊 Статистика (30м)</b> — Win Rate и сделки по каждой монете',
-        '• <b>🏆 Топ связок (30м)</b> — лучшие пары и стратегии',
-        '• <b>📡 Статус рынка (4h)</b> — глобальный тренд 4h EMA 200, RSI и флэт',
-        '• <b>⚙️ Фильтр сигналов</b> — порог силы (1/3, 2/3, 3/3) и безубыток',
+        'Быстрая панель внизу:',
+        '• <b>📊 Статистика</b> — Win Rate и сделки (30m)',
+        '• <b>🏆 Топ пар</b> — лидеры по доходности',
+        '• <b>📡 Рынок 4h</b> — тренд и RSI',
+        '• <b>⚙️ Фильтр</b> — сила сигналов и безубыток',
       ].join('\n');
 
       await editOrSendTelegramMessage(
@@ -1303,7 +1217,7 @@ export async function processTelegramBotUpdate(
         token,
         chatId,
         undefined,
-        '👇 Выберите криптовалюту для просмотра статистики 30м:',
+        '📊 <b>Статистика · 30m</b>\n\nВыберите актив:',
         buildStatsCoinsInlineKeyboard()
       );
       return;
@@ -1312,7 +1226,8 @@ export async function processTelegramBotUpdate(
     if (
       text === TG_TOP_PAIRS_BUTTON_TEXT ||
       text.startsWith('/top') ||
-      lower.includes('топ связ')
+      lower.includes('топ связ') ||
+      lower.includes('топ пар')
     ) {
       const { html, keyboard } = await buildTopPairsMessageAndKeyboard(
         exchange,
@@ -1328,7 +1243,8 @@ export async function processTelegramBotUpdate(
     if (
       text === TG_MARKET_STATUS_BUTTON_TEXT ||
       text.startsWith('/status') ||
-      lower.includes('статус рынка')
+      lower.includes('статус рынка') ||
+      lower.includes('рынок 4h')
     ) {
       const { html, keyboard } = await buildMarketOverviewMessageAndKeyboard(
         exchange,
@@ -1344,7 +1260,7 @@ export async function processTelegramBotUpdate(
       text === TG_SETTINGS_BUTTON_TEXT ||
       text.startsWith('/filter') ||
       text.startsWith('/settings') ||
-      lower.includes('фильтр сигнал')
+      lower.includes('фильтр')
     ) {
       const html = formatFilterSettingsMessage(currentTgConfig, strategyConfig, bjConfig);
       await editOrSendTelegramMessage(
@@ -1359,14 +1275,15 @@ export async function processTelegramBotUpdate(
 
     if (
       text === TG_STATS_BUTTON_TEXT ||
+      text === '📊 Статистика (30м)' ||
       text === '📊 Статистика сделок (30 мин)' ||
       text.startsWith('/stats') ||
       lower.includes('статистик')
     ) {
       const menuText = [
-        '📊 <b>СТАТИСТИКА УСПЕШНОСТИ СДЕЛОК (30 МИН)</b>',
+        '📊 <b>Статистика · 30m</b>',
         '',
-        'Выберите криптовалюту ниже, чтобы затем выбрать стратегию и посмотреть процент успешных сделок:',
+        'Выберите актив:',
       ].join('\n');
 
       await editOrSendTelegramMessage(
