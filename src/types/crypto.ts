@@ -609,7 +609,39 @@ export interface CompletedTradeRecord {
   exitReason: 'TP' | 'SL' | 'SIGNAL';
 }
 
-export type StatsPeriodFilter = 'all' | 'current_month' | 'prev_month' | '7d';
+export type StatsPeriodFilter =
+  | 'all'
+  | '7d'
+  | '30d'
+  | 'current_month'
+  | 'prev_month'
+  | '3m'
+  | '1y'
+  | 'custom';
+
+export interface CustomStatsDateRange {
+  fromDate?: string;
+  toDate?: string;
+}
+
+export interface MonthlyArchiveSummary {
+  monthKey: string; // YYYY-MM
+  monthLabel: string;
+  totalTrades: number;
+  winningTrades: number;
+  losingTrades: number;
+  winRate: number;
+  totalPnlPercent: number;
+  grossProfitPercent: number;
+  grossLossPercent: number;
+  avgWinPercent: number;
+  avgLossPercent: number;
+  profitFactor: number;
+  bestTradePercent: number;
+  worstTradePercent: number;
+  periodStartTimestamp: number;
+  periodEndTimestamp: number;
+}
 
 export interface StrategyPairStats {
   symbol: CryptoSymbol;
@@ -630,6 +662,7 @@ export interface StrategyPairStats {
   worstTradePercent: number;
   periodStartTimestamp?: number;
   periodEndTimestamp?: number;
+  monthlyArchives?: MonthlyArchiveSummary[];
   trades: CompletedTradeRecord[];
 }
 

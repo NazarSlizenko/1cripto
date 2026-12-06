@@ -9,6 +9,7 @@ import {
   boolean,
   doublePrecision,
   index,
+  integer,
   jsonb,
   pgTable,
   serial,
@@ -71,6 +72,43 @@ export const trades = pgTable(
       table.symbol,
       table.strategyId,
       table.exitTimestamp
+    ),
+  ]
+);
+
+// Таблица архивной помесячной статистики по завершенным календарным месяцам
+export const monthlyStats = pgTable(
+  'monthly_stats',
+  {
+    id: serial('id').primaryKey(),
+    summaryKey: text('summary_key').notNull().unique(), // 'YYYY-MM:SYMBOL:STRATEGY:30m'
+    monthKey: text('month_key').notNull(), // 'YYYY-MM'
+    monthLabel: text('month_label').notNull(),
+    symbol: text('symbol').notNull(),
+    baseAsset: text('base_asset').notNull(),
+    strategyId: text('strategy_id').notNull(),
+    timeframe: text('timeframe').notNull().default('30m'),
+    totalTrades: integer('total_trades').notNull(),
+    winningTrades: integer('winning_trades').notNull(),
+    losingTrades: integer('losing_trades').notNull(),
+    winRate: doublePrecision('win_rate').notNull(),
+    totalPnlPercent: doublePrecision('total_pnl_percent').notNull(),
+    grossProfitPercent: doublePrecision('gross_profit_percent').notNull(),
+    grossLossPercent: doublePrecision('gross_loss_percent').notNull(),
+    avgWinPercent: doublePrecision('avg_win_percent').notNull(),
+    avgLossPercent: doublePrecision('avg_loss_percent').notNull(),
+    profitFactor: doublePrecision('profit_factor').notNull(),
+    bestTradePercent: doublePrecision('best_trade_percent').notNull(),
+    worstTradePercent: doublePrecision('worst_trade_percent').notNull(),
+    periodStartTimestamp: bigint('period_start_timestamp', { mode: 'number' }).notNull(),
+    periodEndTimestamp: bigint('period_end_timestamp', { mode: 'number' }).notNull(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('monthly_stats_month_sym_strat_idx').on(
+      table.monthKey,
+      table.symbol,
+      table.strategyId
     ),
   ]
 );

@@ -3,12 +3,13 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BjBotConfig,
   Candle,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  CustomStatsDateRange,
   DzengiAccountSummary,
   DzengiAutoTradeConfig,
   DzengiMarketMode,
@@ -41,6 +42,7 @@ import {
   AlertCircle,
   HelpCircle,
   BarChart2,
+  Calendar,
   ChevronDown,
   Check,
   Info,
@@ -211,7 +213,29 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
     'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
   >('rsi_bb');
   const [statsPeriod, setStatsPeriod] = useState<StatsPeriodFilter>('all');
+  const [isPeriodDropdownOpen, setIsPeriodDropdownOpen] = useState(false);
+  const periodDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [customRange, setCustomRange] = useState<CustomStatsDateRange>(() => {
+    const now = new Date();
+    const toLocal = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate()
+      ).padStart(2, '0')}`;
+    const start = new Date(now.getTime() - 14 * 24 * 60 * 60 * 1000);
+    return { fromDate: toLocal(start), toDate: toLocal(now) };
+  });
   const [statsSubView, setStatsSubView] = useState<'all_coins' | 'trades' | 'monthly'>('all_coins');
+
+  useEffect(() => {
+    if (!isPeriodDropdownOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (periodDropdownRef.current && !periodDropdownRef.current.contains(e.target as Node)) {
+        setIsPeriodDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [isPeriodDropdownOpen]);
 
   const assetInfo = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
   const isPositive24h = changePercent24h >= 0;
@@ -224,19 +248,41 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
 
   const latest50Signals = allSignals.slice(0, 50);
 
-  const nowDate = new Date();
-  const currentMonthShort = nowDate.toLocaleDateString('ru-RU', { month: 'short' }).replace('.', '');
-  const prevMonthShort = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1)
-    .toLocaleDateString('ru-RU', { month: 'short' })
-    .replace('.', '');
+  const nowMs = Date.now();
+  const nowDate = new Date(nowMs);
+  const currentMonthName = nowDate.toLocaleDateString('ru-RU', { month: 'long' });
+  const currentMonthCap = currentMonthName.charAt(0).toUpperCase() + currentMonthName.slice(1);
+  const prevMonthName = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth() - 1,
+    1
+  ).toLocaleDateString('ru-RU', { month: 'long' });
+  const prevMonthCap = prevMonthName.charAt(0).toUpperCase() + prevMonthName.slice(1);
+
+  const periodOptions: Array<{
+    id: StatsPeriodFilter;
+    label: string;
+    hint: string;
+  }> = [
+    { id: 'all', label: 'Всё время', hint: 'весь архив БД + свежие 30м' },
+    { id: '7d', label: '7 дней', hint: 'последняя неделя' },
+    { id: '30d', label: '30 дней', hint: 'скользящий месяц' },
+    { id: 'current_month', label: `Текущий месяц (${currentMonthCap})`, hint: 'с 1-го числа' },
+    { id: 'prev_month', label: `Прошлый месяц (${prevMonthCap})`, hint: 'весь прошлый месяц' },
+    { id: '3m', label: '3 месяца', hint: 'последние 3 месяца' },
+    { id: '1y', label: '1 год', hint: 'за последние 12 месяцев' },
+    { id: 'custom', label: 'Указать даты вручную', hint: 'свое окно С / По' },
+  ];
+  const selectedPeriodOption =
+    periodOptions.find((o) => o.id === statsPeriod) || periodOptions[0];
 
   const rawActivePairStats = stats30mBySymbol[symbol];
   const activePairStats = rawActivePairStats
     ? {
-        rsi_bb: filterPairStatsByPeriod(rawActivePairStats.rsi_bb, statsPeriod),
-        bj_bot: filterPairStatsByPeriod(rawActivePairStats.bj_bot, statsPeriod),
+        rsi_bb: filterPairStatsByPeriod(rawActivePairStats.rsi_bb, statsPeriod, nowMs, customRange),
+        bj_bot: filterPairStatsByPeriod(rawActivePairStats.bj_bot, statsPeriod, nowMs, customRange),
         kea_alpha: rawActivePairStats.kea_alpha
-          ? filterPairStatsByPeriod(rawActivePairStats.kea_alpha, statsPeriod)
+          ? filterPairStatsByPeriod(rawActivePairStats.kea_alpha, statsPeriod, nowMs, customRange)
           : undefined,
       }
     : undefined;
@@ -980,37 +1026,93 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               </div>
             </div>
 
-            {/* 3. Период расчета */}
-            <div>
+            {/* 3. Период расчета (всплывающее меню + произвольные даты) */}
+            <div ref={periodDropdownRef} className="relative">
               <div className="flex items-center justify-between text-[11px] font-medium text-slate-400 mb-1.5">
                 <span>3. Период</span>
                 {activePeriodLabel && (
                   <span className="font-mono text-slate-300">{activePeriodLabel}</span>
                 )}
               </div>
-              <div className="grid grid-cols-4 gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg">
-                {(
-                  [
-                    { id: 'all', label: 'Всё окно' },
-                    { id: 'current_month', label: currentMonthShort },
-                    { id: 'prev_month', label: prevMonthShort },
-                    { id: '7d', label: '7 дней' },
-                  ] as const
-                ).map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    onClick={() => setStatsPeriod(p.id)}
-                    className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium capitalize transition-colors whitespace-nowrap truncate ${
-                      statsPeriod === p.id
-                        ? 'bg-[#222936] text-white font-semibold'
-                        : 'text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    {p.label}
-                  </button>
-                ))}
-              </div>
+
+              <button
+                type="button"
+                onClick={() => setIsPeriodDropdownOpen((prev) => !prev)}
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 bg-[#0B0E14] hover:bg-[#111621] border border-white/[0.08] rounded-lg text-xs text-slate-100 transition-colors"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Calendar className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+                  <span className="font-medium truncate">{selectedPeriodOption.label}</span>
+                  <span className="text-[10px] text-slate-500 hidden sm:inline truncate">
+                    · {selectedPeriodOption.hint}
+                  </span>
+                </span>
+                <ChevronDown
+                  className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${
+                    isPeriodDropdownOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              {isPeriodDropdownOpen && (
+                <div className="absolute left-0 right-0 top-full mt-1.5 bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-50 space-y-0.5 max-h-[300px] overflow-y-auto">
+                  {periodOptions.map((opt) => {
+                    const isSelected = statsPeriod === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => {
+                          setStatsPeriod(opt.id);
+                          setIsPeriodDropdownOpen(false);
+                        }}
+                        className={`w-full px-2.5 py-2 rounded-lg text-xs flex items-center justify-between gap-2 transition-colors border text-left ${
+                          isSelected
+                            ? 'bg-[#222936] text-white font-semibold border-sky-400/30'
+                            : 'hover:bg-white/[0.04] text-slate-300 font-medium border-transparent'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate">{opt.label}</div>
+                          <div className="text-[10px] font-normal text-slate-400 truncate">
+                            {opt.hint}
+                          </div>
+                        </div>
+                        {isSelected && <Check className="w-3.5 h-3.5 text-sky-400 shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {statsPeriod === 'custom' && (
+                <div className="grid grid-cols-2 gap-2 mt-2 p-2.5 rounded-lg bg-[#0B0E14] border border-white/[0.07]">
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] font-medium text-slate-400">С даты</span>
+                    <input
+                      type="date"
+                      value={customRange.fromDate || ''}
+                      max={customRange.toDate || undefined}
+                      onChange={(e) =>
+                        setCustomRange((prev) => ({ ...prev, fromDate: e.target.value }))
+                      }
+                      className="w-full px-2 py-1.5 rounded-md bg-[#161B24] border border-white/[0.1] text-xs font-mono text-slate-100 [color-scheme:dark] focus:outline-none focus:border-sky-400/50"
+                    />
+                  </label>
+                  <label className="flex flex-col gap-1">
+                    <span className="text-[10px] font-medium text-slate-400">По дату</span>
+                    <input
+                      type="date"
+                      value={customRange.toDate || ''}
+                      min={customRange.fromDate || undefined}
+                      onChange={(e) =>
+                        setCustomRange((prev) => ({ ...prev, toDate: e.target.value }))
+                      }
+                      className="w-full px-2 py-1.5 rounded-md bg-[#161B24] border border-white/[0.1] text-xs font-mono text-slate-100 [color-scheme:dark] focus:outline-none focus:border-sky-400/50"
+                    />
+                  </label>
+                </div>
+              )}
             </div>
 
             {/* 4. KPI карточка */}
@@ -1182,10 +1284,10 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                   {CRYPTO_ASSETS.map((a) => {
                     const row = stats30mBySymbol[a.symbol];
                     if (!row) return null;
-                    const r = filterPairStatsByPeriod(row.rsi_bb, statsPeriod);
-                    const b = filterPairStatsByPeriod(row.bj_bot, statsPeriod);
+                    const r = filterPairStatsByPeriod(row.rsi_bb, statsPeriod, nowMs, customRange);
+                    const b = filterPairStatsByPeriod(row.bj_bot, statsPeriod, nowMs, customRange);
                     const k = row.kea_alpha
-                      ? filterPairStatsByPeriod(row.kea_alpha, statsPeriod)
+                      ? filterPairStatsByPeriod(row.kea_alpha, statsPeriod, nowMs, customRange)
                       : undefined;
                     const isSelected = a.symbol === symbol;
 

@@ -51,6 +51,7 @@ import {
 } from './src/math/trendFilter.ts';
 import {
   evaluateStrategyStats,
+  getMonthKeyFromTs,
   mergeDbAndLive30mStats,
 } from './src/math/strategyStats.ts';
 import {
@@ -62,6 +63,7 @@ import {
 import { AuthRequest, requireAuth } from './src/middleware/auth.ts';
 import { isDatabaseConfigured } from './src/db/index.ts';
 import {
+  archiveClosedMonthsInDb,
   cleanupOldSentSignals,
   getAll30mStatsFromDb,
   getLatestBotConfig,
@@ -175,6 +177,7 @@ let dbBackoffUntil = 0;
 let isScanning = false;
 let lastStatsSyncAt = 0;
 let isSyncingStats = false;
+let lastArchivedMonthKey = '';
 let lastSentSignalsCleanupAt = Date.now(); // не запускаем лишний DELETE сразу при старте
 
 let cachedDbStats30m: {
@@ -369,6 +372,12 @@ async function getCachedDbAll30mStats(): Promise<
     return cachedDbStats30m?.data || {};
   }
   try {
+    const currentMonthKey = getMonthKeyFromTs(Date.now());
+    if (lastArchivedMonthKey !== currentMonthKey) {
+      const wasEmpty = lastArchivedMonthKey === '';
+      await archiveClosedMonthsInDb({ forcePrevMonth: !wasEmpty });
+      lastArchivedMonthKey = currentMonthKey;
+    }
     const dbData = await getAll30mStatsFromDb();
     seedPersistedTradeIds(dbData);
     cachedDbStats30m = { updatedAt: Date.now(), data: dbData };
@@ -458,6 +467,28 @@ async function sync30mTradesToPostgres(): Promise<void> {
       }
       cachedDbStats30m = null;
       cachedStats30m = null;
+    }
+
+    if (canUseDb()) {
+      const currentMonthKey = getMonthKeyFromTs(Date.now());
+      const touchedClosedMonths = Array.from(
+        new Set(
+          closedTradesToPersist
+            .map((t) => getMonthKeyFromTs(t.exitTimestamp))
+            .filter((k) => k < currentMonthKey)
+        )
+      );
+      if (lastArchivedMonthKey !== currentMonthKey || touchedClosedMonths.length > 0) {
+        const archivedCount = await archiveClosedMonthsInDb({
+          targetMonthKeys: touchedClosedMonths.length > 0 ? touchedClosedMonths : undefined,
+          forcePrevMonth: lastArchivedMonthKey !== '' && lastArchivedMonthKey !== currentMonthKey,
+        });
+        lastArchivedMonthKey = currentMonthKey;
+        if (archivedCount > 0) {
+          cachedDbStats30m = null;
+          cachedStats30m = null;
+        }
+      }
     }
     lastStatsSyncAt = Date.now();
   } catch (err) {

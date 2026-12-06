@@ -9,10 +9,12 @@ import {
   CompletedTradeRecord,
   CRYPTO_ASSETS,
   CryptoSymbol,
+  CustomStatsDateRange,
   formatCryptoPrice,
   getAssetPairLabel,
   Indicators,
   KeaConfig,
+  MonthlyArchiveSummary,
   MonthlyStrategyStatsRow,
   RsiBbStrategyConfig,
   StatsPeriodFilter,
@@ -103,25 +105,183 @@ function buildPairStatsSummary(
   };
 }
 
+export function getMonthKeyFromTs(ts: number): string {
+  const d = new Date(ts);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+}
+
+function getMonthBoundsFromKey(monthKey: string): { monthStart: number; monthEnd: number; label: string } {
+  const [yStr, mStr] = monthKey.split('-');
+  const year = Number(yStr) || new Date().getFullYear();
+  const monthIdx = Math.max(0, (Number(mStr) || 1) - 1);
+  const d = new Date(year, monthIdx, 1, 0, 0, 0, 0);
+  const rawLabel = d.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
+  const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
+  return {
+    monthStart: d.getTime(),
+    monthEnd: new Date(year, monthIdx + 1, 0, 23, 59, 59, 999).getTime(),
+    label,
+  };
+}
+
+export function combineArchivesAndTrades(
+  symbol: CryptoSymbol,
+  strategyId: StrategyId,
+  timeframe: TimeframeId,
+  includedArchives: MonthlyArchiveSummary[],
+  rawTradesAsc: CompletedTradeRecord[],
+  opts?: {
+    startTs?: number;
+    endTs?: number;
+    strictRange?: boolean;
+    allMonthlyArchives?: MonthlyArchiveSummary[];
+  }
+): StrategyPairStats {
+  const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
+  const strategyTitle =
+    strategyId === 'rsi_bb'
+      ? '1. RSI + Полосы Боллинджера'
+      : strategyId === 'bj_bot'
+      ? '2. Bj Bot (3Commas Bot)'
+      : '3. KEA-30m (Kalman-Entropy)';
+
+  const archivedKeys = new Set(includedArchives.map((a) => a.monthKey));
+  const unarchivedAsc = rawTradesAsc.filter(
+    (t) => !archivedKeys.has(getMonthKeyFromTs(t.exitTimestamp))
+  );
+
+  let totalTrades = 0;
+  let winningTrades = 0;
+  let losingTrades = 0;
+  let totalPnlPercent = 0;
+  let grossProfit = 0;
+  let grossLoss = 0;
+  let bestTradePercent = -Infinity;
+  let worstTradePercent = Infinity;
+  let periodStartTimestamp = opts?.startTs;
+  let periodEndTimestamp = opts?.endTs;
+
+  for (const a of includedArchives) {
+    totalTrades += a.totalTrades;
+    winningTrades += a.winningTrades;
+    losingTrades += a.losingTrades;
+    totalPnlPercent += a.totalPnlPercent;
+    grossProfit += a.grossProfitPercent;
+    grossLoss += a.grossLossPercent;
+    if (a.totalTrades > 0) {
+      if (a.bestTradePercent > bestTradePercent) bestTradePercent = a.bestTradePercent;
+      if (a.worstTradePercent < worstTradePercent) worstTradePercent = a.worstTradePercent;
+    }
+    if (!opts?.strictRange) {
+      if (
+        a.periodStartTimestamp > 0 &&
+        (periodStartTimestamp === undefined || a.periodStartTimestamp < periodStartTimestamp)
+      ) {
+        periodStartTimestamp = a.periodStartTimestamp;
+      }
+      if (
+        a.periodEndTimestamp > 0 &&
+        (periodEndTimestamp === undefined || a.periodEndTimestamp > periodEndTimestamp)
+      ) {
+        periodEndTimestamp = a.periodEndTimestamp;
+      }
+    }
+  }
+
+  for (const t of unarchivedAsc) {
+    totalTrades += 1;
+    totalPnlPercent += t.pnlPercent;
+    if (t.isWin) {
+      winningTrades += 1;
+      grossProfit += t.pnlPercent;
+    } else {
+      losingTrades += 1;
+      grossLoss += Math.abs(t.pnlPercent);
+    }
+    if (t.pnlPercent > bestTradePercent) bestTradePercent = t.pnlPercent;
+    if (t.pnlPercent < worstTradePercent) worstTradePercent = t.pnlPercent;
+
+    if (!opts?.strictRange) {
+      const sTs = t.entryTimestamp || t.exitTimestamp;
+      if (sTs > 0 && (periodStartTimestamp === undefined || sTs < periodStartTimestamp)) {
+        periodStartTimestamp = sTs;
+      }
+      if (
+        t.exitTimestamp > 0 &&
+        (periodEndTimestamp === undefined || t.exitTimestamp > periodEndTimestamp)
+      ) {
+        periodEndTimestamp = t.exitTimestamp;
+      }
+    }
+  }
+
+  const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
+  const avgWinPercent = winningTrades > 0 ? grossProfit / winningTrades : 0;
+  const avgLossPercent = losingTrades > 0 ? -grossLoss / losingTrades : 0;
+  const profitFactor =
+    grossLoss > 0.0001 ? grossProfit / grossLoss : grossProfit > 0 ? 9.99 : 0;
+
+  return {
+    symbol,
+    baseAsset: asset.baseAsset,
+    coinName: asset.name,
+    strategyId,
+    strategyTitle,
+    timeframe,
+    totalTrades,
+    winningTrades,
+    losingTrades,
+    winRate,
+    totalPnlPercent,
+    avgWinPercent,
+    avgLossPercent,
+    profitFactor,
+    bestTradePercent: totalTrades > 0 && isFinite(bestTradePercent) ? bestTradePercent : 0,
+    worstTradePercent: totalTrades > 0 && isFinite(worstTradePercent) ? worstTradePercent : 0,
+    periodStartTimestamp,
+    periodEndTimestamp,
+    monthlyArchives: opts?.allMonthlyArchives ?? (includedArchives.length > 0 ? includedArchives : undefined),
+    trades: [...rawTradesAsc].reverse(),
+  };
+}
+
 export function formatStatsPeriodLabel(startTs?: number, endTs?: number): string {
   if (!startTs || !endTs || endTs < startTs) return '';
+  const sDate = new Date(startTs);
+  const eDate = new Date(endTs);
+  const curYear = new Date().getFullYear();
+  const includeYear = sDate.getFullYear() !== eDate.getFullYear() || sDate.getFullYear() !== curYear;
   const fmt = (ts: number) =>
     new Date(ts).toLocaleDateString('ru-RU', {
       day: '2-digit',
       month: '2-digit',
+      ...(includeYear ? { year: '2-digit' as const } : {}),
     });
-  const sDate = new Date(startTs);
-  const eDate = new Date(endTs);
   const sMid = new Date(sDate.getFullYear(), sDate.getMonth(), sDate.getDate()).getTime();
   const eMid = new Date(eDate.getFullYear(), eDate.getMonth(), eDate.getDate()).getTime();
   const days = Math.max(1, Math.round((eMid - sMid) / (24 * 60 * 60 * 1000)) + 1);
   return `${fmt(startTs)} – ${fmt(endTs)} (${days} дн.)`;
 }
 
+function parseLocalDateInput(dateStr?: string, endOfDay = false): number | null {
+  if (!dateStr) return null;
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const d = endOfDay
+    ? new Date(year, month, day, 23, 59, 59, 999)
+    : new Date(year, month, day, 0, 0, 0, 0);
+  const ts = d.getTime();
+  return Number.isFinite(ts) ? ts : null;
+}
+
 export function filterPairStatsByPeriod(
   stats: StrategyPairStats,
   filter: StatsPeriodFilter,
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  customRange?: CustomStatsDateRange
 ): StrategyPairStats {
   if (filter === 'all') {
     return stats;
@@ -133,16 +293,49 @@ export function filterPairStatsByPeriod(
 
   if (filter === '7d') {
     rangeStart = nowMs - 7 * 24 * 60 * 60 * 1000;
+  } else if (filter === '30d') {
+    rangeStart = nowMs - 30 * 24 * 60 * 60 * 1000;
   } else if (filter === 'current_month') {
     rangeStart = new Date(nowDate.getFullYear(), nowDate.getMonth(), 1, 0, 0, 0, 0).getTime();
   } else if (filter === 'prev_month') {
     rangeStart = new Date(nowDate.getFullYear(), nowDate.getMonth() - 1, 1, 0, 0, 0, 0).getTime();
     rangeEnd = new Date(nowDate.getFullYear(), nowDate.getMonth(), 0, 23, 59, 59, 999).getTime();
+  } else if (filter === '3m') {
+    rangeStart = new Date(
+      nowDate.getFullYear(),
+      nowDate.getMonth() - 3,
+      nowDate.getDate(),
+      0,
+      0,
+      0,
+      0
+    ).getTime();
+  } else if (filter === '1y') {
+    rangeStart = new Date(
+      nowDate.getFullYear() - 1,
+      nowDate.getMonth(),
+      nowDate.getDate(),
+      0,
+      0,
+      0,
+      0
+    ).getTime();
+  } else if (filter === 'custom') {
+    const parsedStart = parseLocalDateInput(customRange?.fromDate, false);
+    const parsedEnd = parseLocalDateInput(customRange?.toDate, true);
+    rangeStart = parsedStart ?? stats.periodStartTimestamp ?? nowMs - 30 * 24 * 60 * 60 * 1000;
+    rangeEnd = parsedEnd ?? nowMs;
+    if (rangeEnd < rangeStart) {
+      const earlier = new Date(rangeEnd);
+      const later = new Date(rangeStart);
+      rangeStart = new Date(earlier.getFullYear(), earlier.getMonth(), earlier.getDate(), 0, 0, 0, 0).getTime();
+      rangeEnd = new Date(later.getFullYear(), later.getMonth(), later.getDate(), 23, 59, 59, 999).getTime();
+    }
   }
 
   const availableStart = stats.periodStartTimestamp ?? 0;
   const availableEnd = stats.periodEndTimestamp ?? nowMs;
-  const effectiveStart = availableStart > 0 ? Math.max(rangeStart, availableStart) : rangeStart;
+  let effectiveStart = availableStart > 0 ? Math.max(rangeStart, availableStart) : rangeStart;
   const effectiveEnd = Math.min(rangeEnd, availableEnd);
 
   const filteredAsc = stats.trades
@@ -150,63 +343,146 @@ export function filterPairStatsByPeriod(
     .slice()
     .sort((a, b) => a.exitTimestamp - b.exitTimestamp);
 
-  return buildPairStatsSummary(stats.symbol, stats.strategyId, stats.timeframe, filteredAsc, {
-    startTs: effectiveStart <= effectiveEnd ? effectiveStart : rangeStart,
-    endTs: effectiveStart <= effectiveEnd ? effectiveEnd : rangeEnd,
-    strictRange: true,
-  });
+  const archives = stats.monthlyArchives || [];
+  if (archives.length > 0 && (filter === 'prev_month' || filter === '3m' || filter === '1y' || filter === 'custom')) {
+    if (filter === 'prev_month') {
+      const prevKey = getMonthKeyFromTs(rangeStart);
+      const prevArch = archives.find((a) => a.monthKey === prevKey);
+      if (prevArch) {
+        return combineArchivesAndTrades(
+          stats.symbol,
+          stats.strategyId,
+          stats.timeframe,
+          [prevArch],
+          filteredAsc,
+          {
+            startTs: effectiveStart <= effectiveEnd ? effectiveStart : prevArch.periodStartTimestamp,
+            endTs: effectiveStart <= effectiveEnd ? effectiveEnd : prevArch.periodEndTimestamp,
+            strictRange: true,
+            allMonthlyArchives: archives,
+          }
+        );
+      }
+    } else {
+      const earliestRawTs =
+        stats.trades.length > 0
+          ? Math.min(...stats.trades.map((t) => t.exitTimestamp))
+          : Infinity;
+      const includedArchives: MonthlyArchiveSummary[] = [];
+      for (const a of archives) {
+        const { monthStart, monthEnd } = getMonthBoundsFromKey(a.monthKey);
+        const fullyInside = monthStart >= rangeStart && monthEnd <= rangeEnd;
+        const beyondRawBuffer =
+          a.periodEndTimestamp >= rangeStart &&
+          a.periodStartTimestamp <= rangeEnd &&
+          monthEnd < earliestRawTs;
+        if (fullyInside || beyondRawBuffer) {
+          includedArchives.push(a);
+          if (beyondRawBuffer && a.periodStartTimestamp > 0 && a.periodStartTimestamp < effectiveStart) {
+            effectiveStart = a.periodStartTimestamp;
+          }
+        }
+      }
+      if (includedArchives.length > 0) {
+        return combineArchivesAndTrades(
+          stats.symbol,
+          stats.strategyId,
+          stats.timeframe,
+          includedArchives,
+          filteredAsc,
+          {
+            startTs: effectiveStart <= effectiveEnd ? effectiveStart : rangeStart,
+            endTs: effectiveStart <= effectiveEnd ? effectiveEnd : rangeEnd,
+            strictRange: true,
+            allMonthlyArchives: archives,
+          }
+        );
+      }
+    }
+  }
+
+  return {
+    ...buildPairStatsSummary(stats.symbol, stats.strategyId, stats.timeframe, filteredAsc, {
+      startTs: effectiveStart <= effectiveEnd ? effectiveStart : rangeStart,
+      endTs: effectiveStart <= effectiveEnd ? effectiveEnd : rangeEnd,
+      strictRange: true,
+    }),
+    monthlyArchives: archives.length > 0 ? archives : undefined,
+  };
 }
 
 export function groupPairStatsByMonth(stats: StrategyPairStats): MonthlyStrategyStatsRow[] {
-  if (!stats.trades || stats.trades.length === 0) {
+  const archives = stats.monthlyArchives || [];
+  if ((!stats.trades || stats.trades.length === 0) && archives.length === 0) {
     return [];
   }
 
-  const buckets = new Map<
-    string,
-    { label: string; trades: CompletedTradeRecord[]; monthStart: number; monthEnd: number }
-  >();
-
+  const tradesByMonth = new Map<string, CompletedTradeRecord[]>();
   for (const t of stats.trades) {
-    const d = new Date(t.exitTimestamp);
-    const year = d.getFullYear();
-    const monthIdx = d.getMonth();
-    const monthKey = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
-    let entry = buckets.get(monthKey);
-    if (!entry) {
-      const rawLabel = d.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
-      const label = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
-      const monthStart = new Date(year, monthIdx, 1, 0, 0, 0, 0).getTime();
-      const monthEnd = new Date(year, monthIdx + 1, 0, 23, 59, 59, 999).getTime();
-      entry = { label, trades: [], monthStart, monthEnd };
-      buckets.set(monthKey, entry);
+    const key = getMonthKeyFromTs(t.exitTimestamp);
+    const arr = tradesByMonth.get(key);
+    if (arr) {
+      arr.push(t);
+    } else {
+      tradesByMonth.set(key, [t]);
     }
-    entry.trades.push(t);
   }
+
+  const archiveByMonth = new Map<string, MonthlyArchiveSummary>();
+  for (const a of archives) {
+    archiveByMonth.set(a.monthKey, a);
+  }
+
+  const allMonthKeys = Array.from(
+    new Set([...tradesByMonth.keys(), ...archiveByMonth.keys()])
+  ).sort((a, b) => b.localeCompare(a));
 
   const availStart = stats.periodStartTimestamp ?? 0;
   const availEnd = stats.periodEndTimestamp ?? Date.now();
 
-  return Array.from(buckets.entries())
-    .sort(([a], [b]) => b.localeCompare(a))
-    .map(([monthKey, b]) => {
-      const sortedAsc = [...b.trades].sort((x, y) => x.exitTimestamp - y.exitTimestamp);
-      const effStart = availStart > 0 ? Math.max(b.monthStart, availStart) : b.monthStart;
-      const effEnd = Math.min(b.monthEnd, availEnd);
+  return allMonthKeys.map((monthKey) => {
+    const arch = archiveByMonth.get(monthKey);
+    const rawTradesAsc = [...(tradesByMonth.get(monthKey) || [])].sort(
+      (x, y) => x.exitTimestamp - y.exitTimestamp
+    );
+    const { monthStart, monthEnd, label } = getMonthBoundsFromKey(monthKey);
+    const effStart = availStart > 0 ? Math.max(monthStart, availStart) : monthStart;
+    const effEnd = Math.min(monthEnd, availEnd);
+
+    if (arch) {
       return {
         monthKey,
-        monthLabel: b.label,
-        stats: buildPairStatsSummary(stats.symbol, stats.strategyId, stats.timeframe, sortedAsc, {
-          startTs: effStart <= effEnd ? effStart : b.monthStart,
-          endTs: effStart <= effEnd ? effEnd : b.monthEnd,
-          strictRange: true,
-        }),
+        monthLabel: arch.monthLabel || label,
+        stats: combineArchivesAndTrades(
+          stats.symbol,
+          stats.strategyId,
+          stats.timeframe,
+          [arch],
+          rawTradesAsc,
+          {
+            startTs: arch.periodStartTimestamp || (effStart <= effEnd ? effStart : monthStart),
+            endTs: arch.periodEndTimestamp || (effStart <= effEnd ? effEnd : monthEnd),
+            strictRange: true,
+            allMonthlyArchives: archives,
+          }
+        ),
       };
-    });
+    }
+
+    return {
+      monthKey,
+      monthLabel: label,
+      stats: buildPairStatsSummary(stats.symbol, stats.strategyId, stats.timeframe, rawTradesAsc, {
+        startTs: effStart <= effEnd ? effStart : monthStart,
+        endTs: effStart <= effEnd ? effEnd : monthEnd,
+        strictRange: true,
+      }),
+    };
+  });
 }
 
 /**
- * Объединяет архивные сделки из PostgreSQL (старше текущего окна свечей)
+ * Объединяет архивные сделки и помесячные итоги из PostgreSQL
  * с актуальным расчетом по текущим настройкам стратегий на свежих 30м свечах.
  */
 export function mergeDbAndLive30mStats(
@@ -214,7 +490,8 @@ export function mergeDbAndLive30mStats(
   liveStats: StrategyPairStats,
   liveWindowStartTs: number
 ): StrategyPairStats {
-  if (!dbStats || dbStats.trades.length === 0) {
+  const dbArchives = dbStats?.monthlyArchives || [];
+  if (!dbStats || (dbStats.trades.length === 0 && dbArchives.length === 0)) {
     return liveStats;
   }
 
@@ -231,11 +508,11 @@ export function mergeDbAndLive30mStats(
     return false;
   });
 
-  if (historicalTrades.length === 0) {
+  if (historicalTrades.length === 0 && dbArchives.length === 0) {
     return liveStats;
   }
 
-  // Объединяем: свежие сделки сверху, затем сортируем от старых к новым для buildPairStatsSummary
+  // Объединяем: свежие сделки + исторические неперекрывающиеся сделки, сортируем от старых к новым
   const combinedChronological = [...liveStats.trades, ...historicalTrades].sort(
     (a, b) => a.exitTimestamp - b.exitTimestamp
   );
@@ -248,6 +525,21 @@ export function mergeDbAndLive30mStats(
     dbStats.periodEndTimestamp || 0,
     liveStats.periodEndTimestamp || 0
   );
+
+  if (dbArchives.length > 0) {
+    return combineArchivesAndTrades(
+      liveStats.symbol,
+      liveStats.strategyId,
+      liveStats.timeframe,
+      dbArchives,
+      combinedChronological,
+      {
+        startTs: isFinite(mergedStart) ? mergedStart : undefined,
+        endTs: mergedEnd > 0 ? mergedEnd : undefined,
+        allMonthlyArchives: dbArchives,
+      }
+    );
+  }
 
   return buildPairStatsSummary(
     liveStats.symbol,

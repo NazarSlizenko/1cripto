@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { and, desc, eq, like, lt } from 'drizzle-orm';
-import { db, isDatabaseConfigured } from './index.ts';
-import { botConfigs, sentSignals, trades } from './schema.ts';
+import { and, desc, eq, gte, like, lt, sql } from 'drizzle-orm';
+import { createPool, db, isDatabaseConfigured } from './index.ts';
+import { botConfigs, monthlyStats, sentSignals, trades } from './schema.ts';
 import {
   BjBotConfig,
   CompletedTradeRecord,
@@ -15,6 +15,7 @@ import {
   DzengiAutoTradeConfig,
   ExchangeId,
   KeaConfig,
+  MonthlyArchiveSummary,
   RsiBbStrategyConfig,
   StrategyId,
   StrategyPairStats,
@@ -23,6 +24,67 @@ import {
   TimeframeId,
 } from '../types/crypto.ts';
 import { DEFAULT_KEA_CONFIG } from '../math/keaAlpha.ts';
+import { combineArchivesAndTrades, getMonthKeyFromTs } from '../math/strategyStats.ts';
+
+let monthlyStatsTableEnsured = false;
+
+export async function ensureMonthlyStatsTable(): Promise<void> {
+  if (monthlyStatsTableEnsured || !isDatabaseConfigured()) return;
+  const pool = createPool();
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS monthly_stats (
+      id SERIAL PRIMARY KEY,
+      summary_key TEXT NOT NULL UNIQUE,
+      month_key TEXT NOT NULL,
+      month_label TEXT NOT NULL,
+      symbol TEXT NOT NULL,
+      base_asset TEXT NOT NULL,
+      strategy_id TEXT NOT NULL,
+      timeframe TEXT NOT NULL DEFAULT '30m',
+      total_trades INTEGER NOT NULL,
+      winning_trades INTEGER NOT NULL,
+      losing_trades INTEGER NOT NULL,
+      win_rate DOUBLE PRECISION NOT NULL,
+      total_pnl_percent DOUBLE PRECISION NOT NULL,
+      gross_profit_percent DOUBLE PRECISION NOT NULL,
+      gross_loss_percent DOUBLE PRECISION NOT NULL,
+      avg_win_percent DOUBLE PRECISION NOT NULL,
+      avg_loss_percent DOUBLE PRECISION NOT NULL,
+      profit_factor DOUBLE PRECISION NOT NULL,
+      best_trade_percent DOUBLE PRECISION NOT NULL,
+      worst_trade_percent DOUBLE PRECISION NOT NULL,
+      period_start_timestamp BIGINT NOT NULL,
+      period_end_timestamp BIGINT NOT NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE INDEX IF NOT EXISTS monthly_stats_month_sym_strat_idx
+      ON monthly_stats (month_key, symbol, strategy_id);
+  `);
+  monthlyStatsTableEnsured = true;
+}
+
+function mapMonthlyArchiveRow(
+  r: typeof monthlyStats.$inferSelect
+): MonthlyArchiveSummary {
+  return {
+    monthKey: r.monthKey,
+    monthLabel: r.monthLabel,
+    totalTrades: Number(r.totalTrades),
+    winningTrades: Number(r.winningTrades),
+    losingTrades: Number(r.losingTrades),
+    winRate: Number(r.winRate),
+    totalPnlPercent: Number(r.totalPnlPercent),
+    grossProfitPercent: Number(r.grossProfitPercent),
+    grossLossPercent: Number(r.grossLossPercent),
+    avgWinPercent: Number(r.avgWinPercent),
+    avgLossPercent: Number(r.avgLossPercent),
+    profitFactor: Number(r.profitFactor),
+    bestTradePercent: Number(r.bestTradePercent),
+    worstTradePercent: Number(r.worstTradePercent),
+    periodStartTimestamp: Number(r.periodStartTimestamp),
+    periodEndTimestamp: Number(r.periodEndTimestamp),
+  };
+}
 
 export interface PersistedBotConfigPayload {
   exchange: ExchangeId;
@@ -37,17 +99,10 @@ export interface PersistedBotConfigPayload {
 function summarizeTradeRows(
   symbol: CryptoSymbol,
   strategyId: StrategyId,
-  rows: (typeof trades.$inferSelect)[]
+  rows: (typeof trades.$inferSelect)[],
+  archives: MonthlyArchiveSummary[] = []
 ): StrategyPairStats {
-  const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol) || CRYPTO_ASSETS[0];
-  const strategyTitle =
-    strategyId === 'rsi_bb'
-      ? '1. RSI + Полосы Боллинджера'
-      : strategyId === 'bj_bot'
-      ? '2. Bj Bot (3Commas Bot)'
-      : '3. KEA-30m (Kalman-Entropy)';
-
-  const mappedTrades: CompletedTradeRecord[] = rows.map((r) => ({
+  const mappedDesc: CompletedTradeRecord[] = rows.map((r) => ({
     id: r.tradeKey,
     symbol: r.symbol as CryptoSymbol,
     baseAsset: r.baseAsset,
@@ -64,58 +119,36 @@ function summarizeTradeRows(
     exitReason: r.exitReason as 'TP' | 'SL' | 'SIGNAL',
   }));
 
-  const totalTrades = mappedTrades.length;
-  const wins = mappedTrades.filter((t) => t.isWin);
-  const losses = mappedTrades.filter((t) => !t.isWin);
-  const winningTrades = wins.length;
-  const losingTrades = losses.length;
-  const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
-  const totalPnlPercent = mappedTrades.reduce((acc, t) => acc + t.pnlPercent, 0);
+  const recentAsc = [...mappedDesc].slice(0, 150).reverse();
+  const combined = combineArchivesAndTrades(
+    symbol,
+    strategyId,
+    '30m',
+    archives,
+    recentAsc,
+    archives.length > 0 ? { allMonthlyArchives: archives } : undefined
+  );
 
-  const grossProfit = wins.reduce((acc, t) => acc + t.pnlPercent, 0);
-  const grossLoss = Math.abs(losses.reduce((acc, t) => acc + t.pnlPercent, 0));
-  const avgWinPercent = winningTrades > 0 ? grossProfit / winningTrades : 0;
-  const avgLossPercent = losingTrades > 0 ? -grossLoss / losingTrades : 0;
-  const profitFactor =
-    grossLoss > 0.0001 ? grossProfit / grossLoss : grossProfit > 0 ? 9.99 : 0;
-
-  const bestTradePercent =
-    totalTrades > 0 ? Math.max(...mappedTrades.map((t) => t.pnlPercent)) : 0;
-  const worstTradePercent =
-    totalTrades > 0 ? Math.min(...mappedTrades.map((t) => t.pnlPercent)) : 0;
-
-  let periodStartTimestamp: number | undefined;
-  let periodEndTimestamp: number | undefined;
-  for (const t of mappedTrades) {
+  // Уточняем periodStartTimestamp/periodEndTimestamp по полной выборке строк (если архивы еще не все покрыли)
+  let periodStartTimestamp = combined.periodStartTimestamp;
+  let periodEndTimestamp = combined.periodEndTimestamp;
+  for (const t of mappedDesc) {
     const sTs = t.entryTimestamp || t.exitTimestamp;
     if (sTs > 0 && (periodStartTimestamp === undefined || sTs < periodStartTimestamp)) {
       periodStartTimestamp = sTs;
     }
-    if (t.exitTimestamp > 0 && (periodEndTimestamp === undefined || t.exitTimestamp > periodEndTimestamp)) {
+    if (
+      t.exitTimestamp > 0 &&
+      (periodEndTimestamp === undefined || t.exitTimestamp > periodEndTimestamp)
+    ) {
       periodEndTimestamp = t.exitTimestamp;
     }
   }
 
   return {
-    symbol,
-    baseAsset: asset.baseAsset,
-    coinName: asset.name,
-    strategyId,
-    strategyTitle,
-    timeframe: '30m',
-    totalTrades,
-    winningTrades,
-    losingTrades,
-    winRate,
-    totalPnlPercent,
-    avgWinPercent,
-    avgLossPercent,
-    profitFactor,
-    bestTradePercent,
-    worstTradePercent,
+    ...combined,
     periodStartTimestamp,
     periodEndTimestamp,
-    trades: mappedTrades.slice(0, 150),
   };
 }
 
@@ -264,18 +297,251 @@ export type Symbol30mStatsBundle = {
   kea_alpha: StrategyPairStats;
 };
 
+/**
+ * Подсчитывает и сохраняет в таблицу monthly_stats итоги по завершенным календарным месяцам.
+ * Текущий (незавершенный) месяц в monthly_stats не записывается.
+ */
+export async function archiveClosedMonthsInDb(options?: {
+  nowMs?: number;
+  targetMonthKeys?: string[];
+  forcePrevMonth?: boolean;
+}): Promise<number> {
+  if (!isDatabaseConfigured()) return 0;
+  await ensureMonthlyStatsTable();
+
+  const nowMs = options?.nowMs ?? Date.now();
+  const nowDate = new Date(nowMs);
+  const currentMonthStartTs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth(),
+    1,
+    0,
+    0,
+    0,
+    0
+  ).getTime();
+  const currentMonthKey = getMonthKeyFromTs(currentMonthStartTs);
+  const prevMonthStartTs = new Date(
+    nowDate.getFullYear(),
+    nowDate.getMonth() - 1,
+    1,
+    0,
+    0,
+    0,
+    0
+  ).getTime();
+  const prevMonthKey = getMonthKeyFromTs(prevMonthStartTs);
+
+  const existingMonthRows = await db
+    .selectDistinct({ monthKey: monthlyStats.monthKey })
+    .from(monthlyStats);
+  const existingMonthKeys = new Set(existingMonthRows.map((r) => r.monthKey));
+
+  let closedTradeRows: (typeof trades.$inferSelect)[] = [];
+  const requestedTargets = (options?.targetMonthKeys || []).filter(
+    (k) => k < currentMonthKey
+  );
+
+  if (requestedTargets.length > 0) {
+    // Загружаем только минимально нужный диапазон по переданным закрытым месяцам
+    const sortedTargets = [...requestedTargets].sort();
+    const [sy, sm] = sortedTargets[0].split('-').map(Number);
+    const [ey, em] = sortedTargets[sortedTargets.length - 1].split('-').map(Number);
+    const rangeStart = new Date(sy, (sm || 1) - 1, 1, 0, 0, 0, 0).getTime();
+    const rangeEnd = Math.min(
+      currentMonthStartTs,
+      new Date(ey, em || 1, 1, 0, 0, 0, 0).getTime()
+    );
+    closedTradeRows = await db
+      .select()
+      .from(trades)
+      .where(
+        and(
+          eq(trades.timeframe, '30m'),
+          gte(trades.exitTimestamp, rangeStart),
+          lt(trades.exitTimestamp, rangeEnd)
+        )
+      );
+  } else if (existingMonthKeys.size === 0) {
+    // Первичная архивация всех уже завершенных месяцев из таблицы trades
+    closedTradeRows = await db
+      .select()
+      .from(trades)
+      .where(and(eq(trades.timeframe, '30m'), lt(trades.exitTimestamp, currentMonthStartTs)));
+  } else if (!existingMonthKeys.has(prevMonthKey) || options?.forcePrevMonth) {
+    // Обновляем только прошлый завершившийся месяц
+    closedTradeRows = await db
+      .select()
+      .from(trades)
+      .where(
+        and(
+          eq(trades.timeframe, '30m'),
+          gte(trades.exitTimestamp, prevMonthStartTs),
+          lt(trades.exitTimestamp, currentMonthStartTs)
+        )
+      );
+  } else {
+    return 0;
+  }
+
+  if (closedTradeRows.length === 0) {
+    return 0;
+  }
+
+  const buckets = new Map<string, (typeof trades.$inferSelect)[]>();
+  for (const r of closedTradeRows) {
+    if (r.strategyId === 'kea_alpha' && !r.tradeKey.startsWith('kea3-')) {
+      continue;
+    }
+    const exitTs = Number(r.exitTimestamp);
+    if (!Number.isFinite(exitTs) || exitTs >= currentMonthStartTs) {
+      continue;
+    }
+    const monthKey = getMonthKeyFromTs(exitTs);
+    if (requestedTargets.length > 0 && !requestedTargets.includes(monthKey)) {
+      continue;
+    }
+    const key = `${monthKey}:${r.symbol}:${r.strategyId}`;
+    const arr = buckets.get(key);
+    if (arr) {
+      arr.push(r);
+    } else {
+      buckets.set(key, [r]);
+    }
+  }
+
+  if (buckets.size === 0) {
+    return 0;
+  }
+
+  const valuesToUpsert: Array<typeof monthlyStats.$inferInsert> = [];
+  for (const [key, list] of buckets.entries()) {
+    const [monthKey, symbol, strategyId] = key.split(':');
+    const [yStr, mStr] = monthKey.split('-');
+    const monthDate = new Date(Number(yStr), (Number(mStr) || 1) - 1, 1);
+    const rawLabel = monthDate.toLocaleDateString('ru-RU', {
+      month: 'long',
+      year: 'numeric',
+    });
+    const monthLabel = rawLabel.charAt(0).toUpperCase() + rawLabel.slice(1);
+    const asset = CRYPTO_ASSETS.find((a) => a.symbol === symbol);
+    const baseAsset = asset?.baseAsset || list[0].baseAsset;
+
+    const totalTrades = list.length;
+    let winningTrades = 0;
+    let losingTrades = 0;
+    let totalPnlPercent = 0;
+    let grossProfitPercent = 0;
+    let grossLossPercent = 0;
+    let bestTradePercent = -Infinity;
+    let worstTradePercent = Infinity;
+    let periodStartTimestamp = Infinity;
+    let periodEndTimestamp = 0;
+
+    for (const r of list) {
+      const pnl = Number(r.pnlPercent);
+      totalPnlPercent += pnl;
+      if (r.isWin) {
+        winningTrades += 1;
+        grossProfitPercent += pnl;
+      } else {
+        losingTrades += 1;
+        grossLossPercent += Math.abs(pnl);
+      }
+      if (pnl > bestTradePercent) bestTradePercent = pnl;
+      if (pnl < worstTradePercent) worstTradePercent = pnl;
+      const startTs = Number(r.entryTimestamp) || Number(r.exitTimestamp);
+      const exitTs = Number(r.exitTimestamp);
+      if (startTs > 0 && startTs < periodStartTimestamp) periodStartTimestamp = startTs;
+      if (exitTs > periodEndTimestamp) periodEndTimestamp = exitTs;
+    }
+
+    const winRate = totalTrades > 0 ? (winningTrades / totalTrades) * 100 : 0;
+    const avgWinPercent = winningTrades > 0 ? grossProfitPercent / winningTrades : 0;
+    const avgLossPercent = losingTrades > 0 ? -grossLossPercent / losingTrades : 0;
+    const profitFactor =
+      grossLossPercent > 0.0001
+        ? grossProfitPercent / grossLossPercent
+        : grossProfitPercent > 0
+        ? 9.99
+        : 0;
+
+    valuesToUpsert.push({
+      summaryKey: `${monthKey}:${symbol}:${strategyId}:30m`,
+      monthKey,
+      monthLabel,
+      symbol,
+      baseAsset,
+      strategyId,
+      timeframe: '30m',
+      totalTrades,
+      winningTrades,
+      losingTrades,
+      winRate,
+      totalPnlPercent,
+      grossProfitPercent,
+      grossLossPercent,
+      avgWinPercent,
+      avgLossPercent,
+      profitFactor,
+      bestTradePercent: isFinite(bestTradePercent) ? bestTradePercent : 0,
+      worstTradePercent: isFinite(worstTradePercent) ? worstTradePercent : 0,
+      periodStartTimestamp: isFinite(periodStartTimestamp) ? periodStartTimestamp : 0,
+      periodEndTimestamp,
+    });
+  }
+
+  for (let i = 0; i < valuesToUpsert.length; i += 100) {
+    const chunk = valuesToUpsert.slice(i, i + 100);
+    await db
+      .insert(monthlyStats)
+      .values(chunk)
+      .onConflictDoUpdate({
+        target: monthlyStats.summaryKey,
+        set: {
+          monthLabel: sql`excluded.month_label`,
+          totalTrades: sql`excluded.total_trades`,
+          winningTrades: sql`excluded.winning_trades`,
+          losingTrades: sql`excluded.losing_trades`,
+          winRate: sql`excluded.win_rate`,
+          totalPnlPercent: sql`excluded.total_pnl_percent`,
+          grossProfitPercent: sql`excluded.gross_profit_percent`,
+          grossLossPercent: sql`excluded.gross_loss_percent`,
+          avgWinPercent: sql`excluded.avg_win_percent`,
+          avgLossPercent: sql`excluded.avg_loss_percent`,
+          profitFactor: sql`excluded.profit_factor`,
+          bestTradePercent: sql`excluded.best_trade_percent`,
+          worstTradePercent: sql`excluded.worst_trade_percent`,
+          periodStartTimestamp: sql`excluded.period_start_timestamp`,
+          periodEndTimestamp: sql`excluded.period_end_timestamp`,
+        },
+      });
+  }
+
+  return valuesToUpsert.length;
+}
+
 export async function getAll30mStatsFromDb(): Promise<
   Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
 > {
   if (!isDatabaseConfigured()) return {};
   try {
-    // Выборка до 5000 последних сделок (~2-3 месяца по 23 активам, ~1 МБ в памяти)
-    const rows = await db
-      .select()
-      .from(trades)
-      .where(eq(trades.timeframe, '30m'))
-      .orderBy(desc(trades.exitTimestamp))
-      .limit(5000);
+    await ensureMonthlyStatsTable();
+
+    // Параллельно берем свежие 5000 сделок (для списка сделок и текущего месяца) и архив закрытых месяцев
+    const [rows, archiveRows] = await Promise.all([
+      db
+        .select()
+        .from(trades)
+        .where(eq(trades.timeframe, '30m'))
+        .orderBy(desc(trades.exitTimestamp))
+        .limit(5000),
+      db
+        .select()
+        .from(monthlyStats)
+        .where(eq(monthlyStats.timeframe, '30m'))
+        .orderBy(desc(monthlyStats.monthKey)),
+    ]);
 
     const grouped: Record<string, (typeof trades.$inferSelect)[]> = {};
     for (const r of rows) {
@@ -287,17 +553,35 @@ export async function getAll30mStatsFromDb(): Promise<
       grouped[key].push(r);
     }
 
+    const groupedArchives: Record<string, MonthlyArchiveSummary[]> = {};
+    for (const ar of archiveRows) {
+      const key = `${ar.symbol}:${ar.strategyId}`;
+      if (!groupedArchives[key]) groupedArchives[key] = [];
+      groupedArchives[key].push(mapMonthlyArchiveRow(ar));
+    }
+
     const result: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
 
     for (const asset of CRYPTO_ASSETS) {
       const rsiRows = grouped[`${asset.symbol}:rsi_bb`] || [];
       const bjRows = grouped[`${asset.symbol}:bj_bot`] || [];
       const keaRows = grouped[`${asset.symbol}:kea_alpha`] || [];
-      if (rsiRows.length > 0 || bjRows.length > 0 || keaRows.length > 0) {
+      const rsiArch = groupedArchives[`${asset.symbol}:rsi_bb`] || [];
+      const bjArch = groupedArchives[`${asset.symbol}:bj_bot`] || [];
+      const keaArch = groupedArchives[`${asset.symbol}:kea_alpha`] || [];
+
+      if (
+        rsiRows.length > 0 ||
+        bjRows.length > 0 ||
+        keaRows.length > 0 ||
+        rsiArch.length > 0 ||
+        bjArch.length > 0 ||
+        keaArch.length > 0
+      ) {
         result[asset.symbol] = {
-          rsi_bb: summarizeTradeRows(asset.symbol, 'rsi_bb', rsiRows),
-          bj_bot: summarizeTradeRows(asset.symbol, 'bj_bot', bjRows),
-          kea_alpha: summarizeTradeRows(asset.symbol, 'kea_alpha', keaRows),
+          rsi_bb: summarizeTradeRows(asset.symbol, 'rsi_bb', rsiRows, rsiArch),
+          bj_bot: summarizeTradeRows(asset.symbol, 'bj_bot', bjRows, bjArch),
+          kea_alpha: summarizeTradeRows(asset.symbol, 'kea_alpha', keaRows, keaArch),
         };
       }
     }
@@ -322,7 +606,8 @@ export async function getPairStats30mFromDb(
     };
   }
   try {
-    const [rsiRows, bjRows, keaRows] = await Promise.all([
+    await ensureMonthlyStatsTable();
+    const [rsiRows, bjRows, keaRows, archRows] = await Promise.all([
       db
         .select()
         .from(trades)
@@ -360,12 +645,21 @@ export async function getPairStats30mFromDb(
         )
         .orderBy(desc(trades.exitTimestamp))
         .limit(300),
+      db
+        .select()
+        .from(monthlyStats)
+        .where(and(eq(monthlyStats.symbol, symbol), eq(monthlyStats.timeframe, '30m')))
+        .orderBy(desc(monthlyStats.monthKey)),
     ]);
 
+    const rsiArch = archRows.filter((a) => a.strategyId === 'rsi_bb').map(mapMonthlyArchiveRow);
+    const bjArch = archRows.filter((a) => a.strategyId === 'bj_bot').map(mapMonthlyArchiveRow);
+    const keaArch = archRows.filter((a) => a.strategyId === 'kea_alpha').map(mapMonthlyArchiveRow);
+
     return {
-      rsi_bb: summarizeTradeRows(symbol, 'rsi_bb', rsiRows),
-      bj_bot: summarizeTradeRows(symbol, 'bj_bot', bjRows),
-      kea_alpha: summarizeTradeRows(symbol, 'kea_alpha', keaRows),
+      rsi_bb: summarizeTradeRows(symbol, 'rsi_bb', rsiRows, rsiArch),
+      bj_bot: summarizeTradeRows(symbol, 'bj_bot', bjRows, bjArch),
+      kea_alpha: summarizeTradeRows(symbol, 'kea_alpha', keaRows, keaArch),
     };
   } catch (error) {
     console.error('Database query failed (getPairStats30mFromDb):', error);
