@@ -691,6 +691,8 @@ export interface DzengiAutoTradeConfig {
   dryRun: boolean;
   minConfluenceScore: 1 | 2 | 3;
   maxConcurrentExposurePercent: number;
+  maxSpreadPercent: number;
+  autoBreakeven: boolean;
   rules: DzengiTradeRule[];
 }
 
@@ -736,7 +738,7 @@ export interface DzengiTradeExecutionLog {
   dzengiSymbol: string;
   strategyId: StrategyId;
   signalType: string;
-  action: 'OPEN' | 'CLOSE';
+  action: 'OPEN' | 'CLOSE' | 'BREAKEVEN';
   side: 'BUY' | 'SELL' | 'CLOSE';
   marketMode: DzengiMarketMode;
   leverage: number;
@@ -762,6 +764,8 @@ export const DEFAULT_DZENGI_TRADE_CONFIG: DzengiAutoTradeConfig = {
   dryRun: true,
   minConfluenceScore: 1,
   maxConcurrentExposurePercent: 40,
+  maxSpreadPercent: 1.5,
+  autoBreakeven: true,
   rules: [
     {
       id: 'rule-btc-bj-lev10',

@@ -38,7 +38,9 @@ import {
   fetchDzengiClosedHistory,
   fetchDzengiLeverageSettings,
   fetchDzengiOpenPositions,
+  hasPositionReachedBreakeven50Pct,
   isDzengiTradingConfigured,
+  moveDzengiPositionToBreakeven,
   sanitizeDzengiTradeConfig,
 } from './src/services/dzengiTradeService.ts';
 import { computeIndicators } from './src/math/indicators.ts';
@@ -72,6 +74,7 @@ import {
   markSignalSentInDb,
   saveCompletedTrades30m,
   Symbol30mStatsBundle,
+  updateLatestDzengiLogsInDb,
   updateLatestTelegramConfigInDb,
   upsertUserBotConfig,
 } from './src/db/repository.ts';
@@ -164,9 +167,22 @@ const executedTradeSignalIds = new Set<string>();
 const dzengiExecutionLogs: DzengiTradeExecutionLog[] = [];
 const knownDzengiPositions = new Map<string, DzengiOpenPosition>();
 const recentlyClosedPositionIds = new Set<string>();
+const breakevenMovedPositionIds = new Set<string>();
+const breakevenRetryAfterByPosId = new Map<string, number>();
+const BREAKEVEN_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
 const simulatedPositionsByKey = new Map<
   string,
-  { side: 'LONG' | 'SHORT'; entryPrice: number; leverage: number; marginUsd: number; quantity: number }
+  {
+    side: 'LONG' | 'SHORT';
+    entryPrice: number;
+    leverage: number;
+    marginUsd: number;
+    quantity: number;
+    dzengiSymbol?: string;
+    stopLoss?: number | null;
+    takeProfit?: number | null;
+    breakevenMoved?: boolean;
+  }
 >();
 let hasSyncedInitialDzengiPositions = false;
 const persistedTradeIds = new Set<string>();
@@ -342,6 +358,9 @@ async function hydrateStateFromDbOnce(): Promise<void> {
             latestCfg.telegramConfig?.chatId || process.env.TELEGRAM_CHAT_ID || '',
         },
       };
+      if (Array.isArray(latestCfg.dzengiLogs) && dzengiExecutionLogs.length === 0) {
+        dzengiExecutionLogs.push(...latestCfg.dzengiLogs.slice(0, 30));
+      }
     }
     for (const id of recentSent) {
       rememberSignalId(id);
@@ -612,11 +631,18 @@ function appendDzengiLog(log: DzengiTradeExecutionLog): void {
   if (dzengiExecutionLogs.length > 50) {
     dzengiExecutionLogs.length = 50;
   }
+  if (canUseDb()) {
+    updateLatestDzengiLogsInDb(dzengiExecutionLogs.slice(0, 30)).catch((err) =>
+      handleDbError('updateLatestDzengiLogsInDb', err)
+    );
+  }
 }
 
 function markClosedPositionId(positionId: string): void {
   if (!positionId) return;
   recentlyClosedPositionIds.add(positionId);
+  breakevenMovedPositionIds.delete(positionId);
+  breakevenRetryAfterByPosId.delete(positionId);
   if (recentlyClosedPositionIds.size > 200) {
     const first = recentlyClosedPositionIds.values().next().value;
     if (first) recentlyClosedPositionIds.delete(first);
@@ -735,16 +761,21 @@ async function handleAutoTradeForClosedSignal(
         targetPrice: signalEvent.targetPrice,
         dryRun: cfg.dryRun,
         maxConcurrentExposurePercent: cfg.maxConcurrentExposurePercent,
+        maxSpreadPercent: cfg.maxSpreadPercent,
       });
       appendDzengiLog(log);
 
-      if (cfg.dryRun && log.status === 'SIMULATED' && entryPx > 0) {
+      if (cfg.dryRun && log.status === 'SIMULATED' && (log.price > 0 || entryPx > 0)) {
         simulatedPositionsByKey.set(simKey, {
           side: entrySide === 'SELL' ? 'SHORT' : 'LONG',
-          entryPrice: entryPx,
+          entryPrice: log.price > 0 ? log.price : entryPx,
           leverage: log.leverage,
           marginUsd: log.marginUsd,
           quantity: log.quantity,
+          dzengiSymbol: log.dzengiSymbol,
+          stopLoss: log.stopLoss ?? null,
+          takeProfit: log.takeProfit ?? null,
+          breakevenMoved: false,
         });
       }
 
@@ -826,10 +857,82 @@ async function runServerMarketScan(): Promise<void> {
       return;
     }
 
+    let liveDzengiPositions: DzengiOpenPosition[] = [];
+
+    async function tryMoveLivePositionToBreakeven(
+      pos: DzengiOpenPosition,
+      livePrice?: number,
+      strategyId: StrategyId = 'bj_bot',
+      signalType: string = 'BREAKEVEN +50%'
+    ): Promise<void> {
+      if (!pos.positionId) return;
+      if (breakevenMovedPositionIds.has(pos.positionId)) return;
+      const retryAfter = breakevenRetryAfterByPosId.get(pos.positionId) || 0;
+      if (Date.now() < retryAfter) return;
+
+      const res = await moveDzengiPositionToBreakeven(pos, {
+        strategyId,
+        dryRun: false,
+        currentPrice: livePrice,
+        signalType,
+      });
+      if (res.alreadyMoved) {
+        breakevenMovedPositionIds.add(pos.positionId);
+        return;
+      }
+      if (res.log) {
+        appendDzengiLog(res.log);
+        if (res.log.status === 'EXECUTED') {
+          breakevenMovedPositionIds.add(pos.positionId);
+          if (typeof res.log.stopLoss === 'number') {
+            pos.stopLoss = res.log.stopLoss;
+          }
+          if (
+            botState.telegramConfig.botToken.trim() &&
+            botState.telegramConfig.chatId.trim()
+          ) {
+            await sendTelegramAlert(
+              botState.telegramConfig,
+              `🛡 <b>Dzengi SL → безубыток</b>\n${res.log.message}`
+            ).catch(() => {});
+          }
+        } else if (res.log.status === 'ERROR') {
+          breakevenRetryAfterByPosId.set(
+            pos.positionId,
+            Date.now() + BREAKEVEN_ERROR_COOLDOWN_MS
+          );
+          if (
+            botState.telegramConfig.botToken.trim() &&
+            botState.telegramConfig.chatId.trim()
+          ) {
+            await sendTelegramAlert(
+              botState.telegramConfig,
+              `⚠️ <b>Dzengi Безубыток</b>\n${res.log.message}`
+            ).catch(() => {});
+          }
+        }
+      } else if (res.retryLater) {
+        breakevenRetryAfterByPosId.set(pos.positionId, Date.now() + 30000);
+      }
+    }
+
     if (canAutoTrade && !dzengiTradeConfig.dryRun && isDzengiTradingConfigured().configured) {
       const livePos = await fetchDzengiOpenPositions().catch(() => null);
       if (livePos) {
+        liveDzengiPositions = livePos;
         await syncKnownDzengiPositions(livePos);
+        if (dzengiTradeConfig.autoBreakeven ?? true) {
+          for (const pos of liveDzengiPositions) {
+            if (hasPositionReachedBreakeven50Pct(pos)) {
+              await tryMoveLivePositionToBreakeven(
+                pos,
+                pos.currentPrice,
+                'bj_bot',
+                'BREAKEVEN +50%'
+              );
+            }
+          }
+        }
       }
     }
 
@@ -961,48 +1064,105 @@ async function runServerMarketScan(): Promise<void> {
 
             // Проверка перевода SL в безубыток (+50% пути к TP)
             if (
-              canSendTg &&
-              notifyBe &&
               lastBjBar.breakevenTriggered &&
               lastBjBar.activeEntryTimestamp &&
               lastBjBar.activeEntryPrice
             ) {
-              const beId = `${asset.symbol}-${timeframe}-${lastBjBar.activeEntryTimestamp}-BREAKEVEN`;
-              if (!sentSet.has(beId)) {
-                rememberSignalId(beId);
-                const beEvent: StrategySignalEvent = {
-                  id: beId,
-                  strategyName: 'Bj Bot',
-                  symbol: asset.symbol,
-                  baseAsset: asset.baseAsset,
-                  timestamp: Date.now(),
-                  candleTimestamp: lastC.timestamp,
-                  type: 'BREAKEVEN',
-                  price: lastC.close,
-                  entryPrice: lastBjBar.activeEntryPrice,
-                  targetPrice: lastBjBar.targetPrice ?? undefined,
-                  rsiValue: lastI.rsi,
-                  bbUpper: lastI.bbUpper,
-                  bbLower: lastI.bbLower,
-                  percentB: lastI.bbPercentB,
-                  confluenceScore: 3,
-                  timeframe,
-                  telegramSent: true,
-                };
-
-                const beMsg = formatSignalTelegramMessage(
-                  beEvent,
-                  exchange,
-                  strategyConfig,
-                  bjConfig
+              if (canAutoTrade && (dzengiTradeConfig.autoBreakeven ?? true)) {
+                const bjRuleForAsset = dzengiTradeConfig.rules.find(
+                  (r) => r.enabled && r.symbol === asset.symbol && r.strategyId === 'bj_bot'
                 );
-                const res = await sendTelegramAlert(telegramConfig, beMsg);
-                if (!res.ok) {
-                  forgetSignalId(beId);
-                } else if (canUseDb()) {
-                  await markSignalSentInDb(beEvent).catch((err) =>
-                    handleDbError('markSignalSentInDb', err)
+                if (bjRuleForAsset) {
+                  if (!dzengiTradeConfig.dryRun) {
+                    const matchingPos = liveDzengiPositions.filter(
+                      (p) =>
+                        p.appSymbol === asset.symbol ||
+                        p.symbol === resolveDzengiOrderSymbol(asset.symbol, bjRuleForAsset.marketMode)?.dzengiSymbol
+                    );
+                    for (const pos of matchingPos) {
+                      await tryMoveLivePositionToBreakeven(
+                        pos,
+                        lastC.close,
+                        'bj_bot',
+                        'Bj Bot BE +50%'
+                      );
+                    }
+                  } else {
+                    const simKey = `${asset.symbol}:bj_bot`;
+                    const simPos = simulatedPositionsByKey.get(simKey);
+                    if (simPos && !simPos.breakevenMoved) {
+                      const simRes = await moveDzengiPositionToBreakeven(
+                        {
+                          positionId: `sim-${asset.symbol}`,
+                          symbol:
+                            simPos.dzengiSymbol ||
+                            resolveDzengiOrderSymbol(asset.symbol, bjRuleForAsset.marketMode)?.dzengiSymbol ||
+                            asset.symbol,
+                          appSymbol: asset.symbol,
+                          side: simPos.side,
+                          quantity: simPos.quantity,
+                          openPrice: simPos.entryPrice,
+                          currentPrice: lastC.close,
+                          leverage: simPos.leverage,
+                          marginUsd: simPos.marginUsd,
+                          stopLoss: simPos.stopLoss ?? null,
+                          takeProfit: simPos.takeProfit ?? null,
+                        },
+                        {
+                          strategyId: 'bj_bot',
+                          dryRun: true,
+                          currentPrice: lastC.close,
+                          signalType: 'Bj Bot BE +50%',
+                        }
+                      );
+                      if (simRes.log) {
+                        simPos.breakevenMoved = true;
+                        simPos.stopLoss = simRes.log.stopLoss ?? simPos.entryPrice;
+                        appendDzengiLog(simRes.log);
+                      }
+                    }
+                  }
+                }
+              }
+
+              if (canSendTg && notifyBe) {
+                const beId = `${asset.symbol}-${timeframe}-${lastBjBar.activeEntryTimestamp}-BREAKEVEN`;
+                if (!sentSet.has(beId)) {
+                  rememberSignalId(beId);
+                  const beEvent: StrategySignalEvent = {
+                    id: beId,
+                    strategyName: 'Bj Bot',
+                    symbol: asset.symbol,
+                    baseAsset: asset.baseAsset,
+                    timestamp: Date.now(),
+                    candleTimestamp: lastC.timestamp,
+                    type: 'BREAKEVEN',
+                    price: lastC.close,
+                    entryPrice: lastBjBar.activeEntryPrice,
+                    targetPrice: lastBjBar.targetPrice ?? undefined,
+                    rsiValue: lastI.rsi,
+                    bbUpper: lastI.bbUpper,
+                    bbLower: lastI.bbLower,
+                    percentB: lastI.bbPercentB,
+                    confluenceScore: 3,
+                    timeframe,
+                    telegramSent: true,
+                  };
+
+                  const beMsg = formatSignalTelegramMessage(
+                    beEvent,
+                    exchange,
+                    strategyConfig,
+                    bjConfig
                   );
+                  const res = await sendTelegramAlert(telegramConfig, beMsg);
+                  if (!res.ok) {
+                    forgetSignalId(beId);
+                  } else if (canUseDb()) {
+                    await markSignalSentInDb(beEvent).catch((err) =>
+                      handleDbError('markSignalSentInDb', err)
+                    );
+                  }
                 }
               }
             }
@@ -1054,6 +1214,63 @@ async function runServerMarketScan(): Promise<void> {
                 await markSignalSentInDb(signalEvent).catch((err) =>
                   handleDbError('markSignalSentInDb', err)
                 );
+              }
+            }
+          }
+        }
+        // Универсальный контроль безубытка +50% пути к TP для всех открытых/симулированных позиций по активу (включая KEA-30m и RSI+BB)
+        if (canAutoTrade && (dzengiTradeConfig.autoBreakeven ?? true)) {
+          if (!dzengiTradeConfig.dryRun) {
+            for (const pos of liveDzengiPositions) {
+              if (
+                pos.appSymbol === asset.symbol &&
+                hasPositionReachedBreakeven50Pct(pos, lastC.close)
+              ) {
+                const matchingRule = dzengiTradeConfig.rules.find(
+                  (r) => r.enabled && r.symbol === asset.symbol
+                );
+                await tryMoveLivePositionToBreakeven(
+                  pos,
+                  lastC.close,
+                  matchingRule?.strategyId || 'bj_bot',
+                  'BREAKEVEN +50%'
+                );
+              }
+            }
+          } else {
+            for (const rule of dzengiTradeConfig.rules) {
+              if (!rule.enabled || rule.symbol !== asset.symbol) continue;
+              const simKey = `${rule.symbol}:${rule.strategyId}`;
+              const simPos = simulatedPositionsByKey.get(simKey);
+              if (!simPos || simPos.breakevenMoved) continue;
+              const virtualPos: DzengiOpenPosition = {
+                positionId: `sim-${rule.symbol}`,
+                symbol:
+                  simPos.dzengiSymbol ||
+                  resolveDzengiOrderSymbol(rule.symbol, rule.marketMode)?.dzengiSymbol ||
+                  rule.symbol,
+                appSymbol: rule.symbol,
+                side: simPos.side,
+                quantity: simPos.quantity,
+                openPrice: simPos.entryPrice,
+                currentPrice: lastC.close,
+                leverage: simPos.leverage,
+                marginUsd: simPos.marginUsd,
+                stopLoss: simPos.stopLoss ?? null,
+                takeProfit: simPos.takeProfit ?? null,
+              };
+              if (hasPositionReachedBreakeven50Pct(virtualPos, lastC.close)) {
+                const simRes = await moveDzengiPositionToBreakeven(virtualPos, {
+                  strategyId: rule.strategyId,
+                  dryRun: true,
+                  currentPrice: lastC.close,
+                  signalType: 'BREAKEVEN +50%',
+                });
+                if (simRes.log) {
+                  simPos.breakevenMoved = true;
+                  simPos.stopLoss = simRes.log.stopLoss ?? simPos.entryPrice;
+                  appendDzengiLog(simRes.log);
+                }
               }
             }
           }
@@ -1231,9 +1448,10 @@ async function startServer() {
       if (uid && cachedUserConfigByUid.get(uid) !== signature) {
         cachedUserConfigByUid.set(uid, signature);
         if (canUseDb()) {
-          await upsertUserBotConfig(uid, payloadToSave).catch((err) =>
-            handleDbError('upsertUserBotConfig', err)
-          );
+          await upsertUserBotConfig(uid, {
+            ...payloadToSave,
+            dzengiLogs: dzengiExecutionLogs.slice(0, 30),
+          }).catch((err) => handleDbError('upsertUserBotConfig', err));
         }
       }
 
@@ -1362,9 +1580,10 @@ async function startServer() {
       if (uid && cachedUserConfigByUid.get(uid) !== signature) {
         cachedUserConfigByUid.set(uid, signature);
         if (canUseDb()) {
-          await upsertUserBotConfig(uid, payloadToSave).catch((err) =>
-            handleDbError('upsertUserBotConfig', err)
-          );
+          await upsertUserBotConfig(uid, {
+            ...payloadToSave,
+            dzengiLogs: dzengiExecutionLogs.slice(0, 30),
+          }).catch((err) => handleDbError('upsertUserBotConfig', err));
         }
       }
       res.json({ ok: true, config: botState.dzengiTradeConfig });
@@ -1428,6 +1647,7 @@ async function startServer() {
         dryRun,
         maxConcurrentExposurePercent:
           botState.dzengiTradeConfig.maxConcurrentExposurePercent || 100,
+        maxSpreadPercent: botState.dzengiTradeConfig.maxSpreadPercent,
       });
       appendDzengiLog(log);
       res.json({ ok: log.status === 'EXECUTED' || log.status === 'SIMULATED', log });

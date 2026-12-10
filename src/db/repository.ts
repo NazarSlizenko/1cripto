@@ -13,6 +13,7 @@ import {
   CryptoSymbol,
   DEFAULT_DZENGI_TRADE_CONFIG,
   DzengiAutoTradeConfig,
+  DzengiTradeExecutionLog,
   ExchangeId,
   KeaConfig,
   MonthlyArchiveSummary,
@@ -110,6 +111,7 @@ export interface PersistedBotConfigPayload {
   bjConfig: BjBotConfig;
   keaConfig?: KeaConfig;
   dzengiTradeConfig?: DzengiAutoTradeConfig;
+  dzengiLogs?: DzengiTradeExecutionLog[];
   telegramConfig: TelegramConfig;
 }
 
@@ -173,8 +175,9 @@ function extractPersistedConfigs(row: typeof botConfigs.$inferSelect): Persisted
   const rawStrategy = (row.strategyConfig || {}) as RsiBbStrategyConfig & {
     __keaConfig?: KeaConfig;
     __dzengiTradeConfig?: DzengiAutoTradeConfig;
+    __dzengiLogs?: DzengiTradeExecutionLog[];
   };
-  const { __keaConfig, __dzengiTradeConfig, ...cleanStrategy } = rawStrategy;
+  const { __keaConfig, __dzengiTradeConfig, __dzengiLogs, ...cleanStrategy } = rawStrategy;
   return {
     exchange: row.exchange as ExchangeId,
     timeframe: row.timeframe as TimeframeId,
@@ -184,6 +187,7 @@ function extractPersistedConfigs(row: typeof botConfigs.$inferSelect): Persisted
     dzengiTradeConfig: __dzengiTradeConfig
       ? { ...DEFAULT_DZENGI_TRADE_CONFIG, ...__dzengiTradeConfig }
       : DEFAULT_DZENGI_TRADE_CONFIG,
+    dzengiLogs: Array.isArray(__dzengiLogs) ? __dzengiLogs.slice(0, 30) : [],
     telegramConfig: row.telegramConfig,
   };
 }
@@ -238,6 +242,9 @@ export async function upsertUserBotConfig(
       ...payload.strategyConfig,
       ...(payload.keaConfig ? { __keaConfig: payload.keaConfig } : {}),
       ...(payload.dzengiTradeConfig ? { __dzengiTradeConfig: payload.dzengiTradeConfig } : {}),
+      ...(Array.isArray(payload.dzengiLogs) && payload.dzengiLogs.length > 0
+        ? { __dzengiLogs: payload.dzengiLogs.slice(0, 30) }
+        : {}),
     } as RsiBbStrategyConfig;
 
     await db
@@ -779,5 +786,34 @@ export async function updateLatestTelegramConfigInDb(
       .where(eq(botConfigs.id, rows[0].id));
   } catch (error) {
     console.error('Database query failed (updateLatestTelegramConfigInDb):', error);
+  }
+}
+
+export async function updateLatestDzengiLogsInDb(
+  dzengiLogs: DzengiTradeExecutionLog[]
+): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  try {
+    const rows = await db
+      .select({ id: botConfigs.id, strategyConfig: botConfigs.strategyConfig })
+      .from(botConfigs)
+      .orderBy(desc(botConfigs.updatedAt))
+      .limit(1);
+
+    if (rows.length === 0) return;
+    const prev = (rows[0].strategyConfig || {}) as RsiBbStrategyConfig & {
+      __dzengiLogs?: DzengiTradeExecutionLog[];
+    };
+    await db
+      .update(botConfigs)
+      .set({
+        strategyConfig: {
+          ...prev,
+          __dzengiLogs: dzengiLogs.slice(0, 30),
+        } as RsiBbStrategyConfig,
+      })
+      .where(eq(botConfigs.id, rows[0].id));
+  } catch (error) {
+    console.error('Database query failed (updateLatestDzengiLogsInDb):', error);
   }
 }

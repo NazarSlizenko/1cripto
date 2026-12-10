@@ -475,6 +475,80 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             />
           </div>
         </div>
+
+        <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
+          <div>
+            <div className="flex items-center justify-between text-[10px] mb-1">
+              <span className="text-slate-400">Макс. спред перед входом</span>
+              <span className="font-mono tabular-nums text-white font-semibold">
+                {(config.maxSpreadPercent ?? 1.5) > 0
+                  ? `${(config.maxSpreadPercent ?? 1.5).toFixed(1)}%`
+                  : 'Выкл'}
+              </span>
+            </div>
+            <div className="grid grid-cols-5 gap-1 p-0.5 bg-[#11151D] border border-white/[0.06] rounded-md">
+              {([0.5, 1.0, 1.5, 3.0, 0] as const).map((val) => {
+                const active =
+                  val === 0
+                    ? (config.maxSpreadPercent ?? 1.5) === 0
+                    : Math.abs((config.maxSpreadPercent ?? 1.5) - val) < 0.05;
+                return (
+                  <button
+                    key={val}
+                    type="button"
+                    disabled={saving}
+                    onClick={() => onUpdateConfig({ ...config, maxSpreadPercent: val })}
+                    className={`py-1 rounded text-[11px] font-mono tabular-nums cursor-pointer transition-colors ${
+                      active
+                        ? 'bg-[#222936] text-white font-semibold'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {val === 0 ? 'Выкл' : `${val.toFixed(1)}%`}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-1">
+              Блокирует вход при широком спреде bid/ask (защита от неликвида вроде SHIB)
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-3 pt-1">
+            <div>
+              <div className="text-[11px] font-medium text-slate-200">
+                Авто-безубыток SL → вход
+              </div>
+              <div className="text-[10px] text-slate-500">
+                На +50% пути к TP переносит Stop Loss позиции на Dzengi в цену входа
+              </div>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={config.autoBreakeven ?? true}
+              aria-label="Авто-безубыток Stop Loss на Dzengi"
+              disabled={saving}
+              onClick={() =>
+                onUpdateConfig({
+                  ...config,
+                  autoBreakeven: !(config.autoBreakeven ?? true),
+                })
+              }
+              className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                (config.autoBreakeven ?? true)
+                  ? 'bg-sky-500 border-transparent'
+                  : 'bg-[#171C26] border-white/[0.14]'
+              }`}
+            >
+              <span
+                className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                  (config.autoBreakeven ?? true) ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
       </div>
 
       {/* Блок 3: Конструктор торгового правила */}
@@ -810,18 +884,24 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
       )}
 
       {/* Блок 6: Журнал исполнения */}
-      {logs.length > 0 && (
-        <div className="rounded-xl border border-white/[0.08] bg-[#0B0E14] overflow-hidden">
-          <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
-            <span className="text-xs font-semibold text-white">Журнал ордеров</span>
-            {currentSpotPrice > 0 && (
-              <span className="text-[10px] font-mono tabular-nums text-slate-500">
-                {getAssetPairLabel(currentSymbol)} ${formatCryptoPrice(currentSpotPrice, currentSymbol)}
-              </span>
-            )}
+      <div className="rounded-xl border border-white/[0.08] bg-[#0B0E14] overflow-hidden">
+        <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
+          <span className="text-xs font-semibold text-white">
+            Журнал ордеров{logs.length > 0 ? ` (${logs.length})` : ''}
+          </span>
+          {currentSpotPrice > 0 && (
+            <span className="text-[10px] font-mono tabular-nums text-slate-500">
+              {getAssetPairLabel(currentSymbol)} ${formatCryptoPrice(currentSpotPrice, currentSymbol)}
+            </span>
+          )}
+        </div>
+        {logs.length === 0 ? (
+          <div className="px-3.5 py-4 text-[11px] text-slate-500 leading-relaxed">
+            Записей пока нет — здесь будут появляться исполнения, симуляции, пропуски и ошибки по сигналам или ручным кнопкам.
           </div>
+        ) : (
           <div className="divide-y divide-white/[0.06] max-h-[260px] overflow-y-auto">
-            {logs.slice(0, 15).map((log) => {
+            {logs.slice(0, 30).map((log) => {
               const hasOutcome = typeof log.priceChangePercent === 'number';
               const pxPct = log.priceChangePercent ?? 0;
               const pnlPct = log.pnlPercent;
@@ -848,6 +928,12 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
                           ? 'ОШИБКА'
                           : 'ПРОПУЩЕНО'}
                       </span>
+
+                      {log.action === 'BREAKEVEN' && (
+                        <span className="px-1.5 py-0.5 rounded font-sans text-[10px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/25 shrink-0">
+                          SL → БЕЗУБЫТОК
+                        </span>
+                      )}
 
                       {hasOutcome && (
                         <span
@@ -900,8 +986,8 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
               );
             })}
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 };

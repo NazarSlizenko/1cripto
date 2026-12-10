@@ -451,6 +451,7 @@ export interface ExecuteDzengiTradeInput {
   targetPrice?: number;
   dryRun: boolean;
   maxConcurrentExposurePercent: number;
+  maxSpreadPercent?: number;
   previewAccountUsd?: number;
 }
 
@@ -510,6 +511,36 @@ export async function executeDzengiTradeOrder(
         status: 'ERROR',
         message: `Инструмент ${resolved.dzengiSymbol} не найден в спецификации Dzengi`,
       };
+    }
+
+    const bidPrice = dzTicker && dzTicker.bidPrice > 0 ? dzTicker.bidPrice : 0;
+    const askPrice = dzTicker && dzTicker.askPrice > 0 ? dzTicker.askPrice : 0;
+    const lastDzPrice = dzTicker && dzTicker.lastPrice > 0 ? dzTicker.lastPrice : 0;
+
+    // Фильтр максимального спреда перед входом на Dzengi
+    const maxSpread =
+      typeof input.maxSpreadPercent === 'number' && !isNaN(input.maxSpreadPercent)
+        ? input.maxSpreadPercent
+        : 0;
+    if (maxSpread > 0 && bidPrice > 0 && askPrice > bidPrice) {
+      const midPrice = (bidPrice + askPrice) / 2;
+      const spreadPercent = ((askPrice - bidPrice) / midPrice) * 100;
+      if (spreadPercent > maxSpread) {
+        const tick = symRule.tickSize > 0 ? symRule.tickSize : midPrice * 1e-6;
+        const priceDec = getTickDecimals(tick, symRule.quotePrecision);
+        return {
+          ...baseLog,
+          price: midPrice,
+          id: `dz-skip-${now}-${input.symbol}`,
+          status: 'SKIPPED',
+          message: `Спред ${resolved.dzengiSymbol} слишком широкий: ${spreadPercent.toFixed(
+            2
+          )}% > ${maxSpread.toFixed(1)}% (bid ${formatPlainDecimal(
+            bidPrice,
+            priceDec
+          )} / ask ${formatPlainDecimal(askPrice, priceDec)})`,
+        };
+      }
     }
 
     let usdFree = input.previewAccountUsd ?? 1000;
@@ -596,9 +627,6 @@ export async function executeDzengiTradeOrder(
       }
     }
 
-    const bidPrice = dzTicker && dzTicker.bidPrice > 0 ? dzTicker.bidPrice : 0;
-    const askPrice = dzTicker && dzTicker.askPrice > 0 ? dzTicker.askPrice : 0;
-    const lastDzPrice = dzTicker && dzTicker.lastPrice > 0 ? dzTicker.lastPrice : 0;
     const dzExecPrice =
       input.side === 'BUY'
         ? askPrice || lastDzPrice
@@ -1111,6 +1139,178 @@ export async function closeMatchingDzengiPositions(params: {
   }
 }
 
+export function hasPositionReachedBreakeven50Pct(
+  pos: DzengiOpenPosition,
+  livePrice?: number
+): boolean {
+  if (!pos.openPrice || pos.openPrice <= 0) return false;
+  if (typeof pos.takeProfit !== 'number' || pos.takeProfit <= 0) return false;
+  const curPx =
+    typeof livePrice === 'number' && livePrice > 0
+      ? livePrice
+      : pos.currentPrice && pos.currentPrice > 0
+      ? pos.currentPrice
+      : 0;
+  if (curPx <= 0) return false;
+
+  if (pos.side === 'LONG') {
+    if (pos.takeProfit <= pos.openPrice) return false;
+    const halfTarget = pos.openPrice + (pos.takeProfit - pos.openPrice) * 0.5;
+    return curPx >= halfTarget;
+  }
+  if (pos.takeProfit >= pos.openPrice) return false;
+  const halfTarget = pos.openPrice - (pos.openPrice - pos.takeProfit) * 0.5;
+  return curPx <= halfTarget;
+}
+
+export async function moveDzengiPositionToBreakeven(
+  pos: DzengiOpenPosition,
+  opts?: {
+    strategyId?: StrategyId;
+    dryRun?: boolean;
+    currentPrice?: number;
+    signalType?: string;
+  }
+): Promise<{
+  log?: DzengiTradeExecutionLog;
+  alreadyMoved?: boolean;
+  retryLater?: boolean;
+}> {
+  const now = Date.now();
+  const appSymbol =
+    pos.appSymbol || mapDzengiSymbolToAppSymbol(pos.symbol) || 'BTCUSDT';
+  const lev = pos.leverage || 1;
+  const strategyId: StrategyId = opts?.strategyId || 'bj_bot';
+  const signalType = opts?.signalType || 'BREAKEVEN +50%';
+
+  if (!pos.openPrice || pos.openPrice <= 0) {
+    return { retryLater: false };
+  }
+
+  const [rulesMap, dzTicker] = await Promise.all([
+    getDzengiSymbolRulesMap().catch(() => null),
+    fetchDzengiSymbolTicker(pos.symbol).catch(() => null),
+  ]);
+  const symRule = rulesMap?.get(pos.symbol);
+  const tick = symRule && symRule.tickSize > 0 ? symRule.tickSize : pos.openPrice * 1e-6;
+  const priceDec = getTickDecimals(tick, symRule?.quotePrecision ?? 8);
+  const roundedBe = roundToTickDirectional(pos.openPrice, tick, priceDec, 'nearest');
+  const beSl = roundedBe > 0 ? roundedBe : pos.openPrice;
+  const beFormatted = formatPlainDecimal(beSl, priceDec);
+
+  if (pos.side === 'LONG') {
+    if (typeof pos.stopLoss === 'number' && pos.stopLoss >= beSl - tick * 0.5) {
+      return { alreadyMoved: true };
+    }
+  } else {
+    if (
+      typeof pos.stopLoss === 'number' &&
+      pos.stopLoss > 0 &&
+      pos.stopLoss <= beSl + tick * 0.5
+    ) {
+      return { alreadyMoved: true };
+    }
+  }
+
+  const curBid =
+    dzTicker && dzTicker.bidPrice > 0
+      ? dzTicker.bidPrice
+      : opts?.currentPrice || pos.currentPrice || 0;
+  const curAsk =
+    dzTicker && dzTicker.askPrice > 0
+      ? dzTicker.askPrice
+      : opts?.currentPrice || pos.currentPrice || 0;
+  const minGapPct = symRule?.minSLGap && symRule.minSLGap > 0 ? symRule.minSLGap / 100 : 0;
+
+  if (pos.side === 'LONG') {
+    if (curBid > 0 && beSl >= curBid * (1 - minGapPct) - tick * 0.5) {
+      return { retryLater: true };
+    }
+  } else {
+    if (curAsk > 0 && beSl <= curAsk * (1 + minGapPct) + tick * 0.5) {
+      return { retryLater: true };
+    }
+  }
+
+  const baseBeLog = {
+    id: `dz-be-${now}-${pos.positionId || appSymbol}`,
+    timestamp: now,
+    symbol: appSymbol,
+    dzengiSymbol: pos.symbol,
+    strategyId,
+    signalType,
+    action: 'BREAKEVEN' as const,
+    side: pos.side === 'LONG' ? ('BUY' as const) : ('SELL' as const),
+    marketMode: lev > 1 ? ('LEVERAGE' as const) : ('SPOT' as const),
+    leverage: lev,
+    maxUsdPercent: 0,
+    marginUsd: pos.marginUsd || 0,
+    notionalUsd: pos.quantity * pos.openPrice,
+    quantity: pos.quantity,
+    price: pos.side === 'LONG' ? curBid || pos.openPrice : curAsk || pos.openPrice,
+    stopLoss: beSl,
+    takeProfit: pos.takeProfit ?? null,
+    entryPrice: pos.openPrice,
+    orderId: pos.positionId,
+  };
+
+  if (opts?.dryRun) {
+    return {
+      log: {
+        ...baseBeLog,
+        id: `dz-sim-be-${now}-${appSymbol}`,
+        status: 'SIMULATED',
+        message: `Симуляция безубытка ${pos.symbol} (${pos.side}): SL → цена входа $${beFormatted}`,
+      },
+    };
+  }
+
+  if (!isDzengiTradingConfigured().configured) {
+    return { retryLater: false };
+  }
+
+  try {
+    const params: Record<string, string | number | boolean | undefined> = {
+      positionId: pos.positionId,
+      stopLoss: beFormatted,
+    };
+    if (typeof pos.takeProfit === 'number' && pos.takeProfit > 0) {
+      params.takeProfit = formatPlainDecimal(pos.takeProfit, priceDec);
+    }
+
+    try {
+      await dzengiSignedRequest<any>('POST', '/api/v2/updateTradingPosition', params);
+    } catch (errV2: any) {
+      const msg = String(errV2?.message || '');
+      if (msg.includes('(404)') || msg.toLowerCase().includes('not found')) {
+        await dzengiSignedRequest<any>('POST', '/api/v1/updateTradingPosition', params);
+      } else {
+        throw errV2;
+      }
+    }
+
+    return {
+      log: {
+        ...baseBeLog,
+        status: 'EXECUTED',
+        message: `SL → безубыток #${pos.positionId} (${pos.symbol} · ${pos.side}): $${beFormatted}`,
+      },
+    };
+  } catch (err: any) {
+    return {
+      log: {
+        ...baseBeLog,
+        id: `dz-be-err-${now}-${pos.positionId || appSymbol}`,
+        status: 'ERROR',
+        message: `Ошибка переноса SL в безубыток #${pos.positionId} (${pos.symbol}): ${
+          err?.message || 'Ошибка API'
+        }`,
+      },
+      retryLater: true,
+    };
+  }
+}
+
 export function sanitizeDzengiTradeConfig(
   raw: any,
   fallback: DzengiAutoTradeConfig = DEFAULT_DZENGI_TRADE_CONFIG
@@ -1122,6 +1322,17 @@ export function sanitizeDzengiTradeConfig(
     5,
     Math.min(100, Number(raw.maxConcurrentExposurePercent) || fallback.maxConcurrentExposurePercent)
   );
+  const rawSpread = Number(raw.maxSpreadPercent);
+  const maxSpreadPercent =
+    raw.maxSpreadPercent === undefined || raw.maxSpreadPercent === null || isNaN(rawSpread)
+      ? fallback.maxSpreadPercent ?? 1.5
+      : rawSpread <= 0
+      ? 0
+      : Number(Math.max(0.1, Math.min(20, rawSpread)).toFixed(1));
+  const autoBreakeven =
+    typeof raw.autoBreakeven === 'boolean'
+      ? raw.autoBreakeven
+      : fallback.autoBreakeven ?? true;
 
   const validRules: DzengiTradeRule[] = [];
   const hasExplicitRules = Array.isArray(raw.rules);
@@ -1159,6 +1370,8 @@ export function sanitizeDzengiTradeConfig(
     dryRun: raw.dryRun !== false,
     minConfluenceScore: minScore,
     maxConcurrentExposurePercent: maxExposure,
+    maxSpreadPercent,
+    autoBreakeven,
     rules: hasExplicitRules ? validRules : fallback.rules,
   };
 }
