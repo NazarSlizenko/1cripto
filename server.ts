@@ -67,7 +67,6 @@ import {
   cleanupOldSentSignals,
   getAll30mStatsFromDb,
   getLatestBotConfig,
-  getPairStats30mFromDb,
   getRecentSentSignalIds,
   getUserBotConfig,
   markSignalSentInDb,
@@ -85,8 +84,8 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const SERVER_SCAN_INTERVAL_MS = 15000;
 const STATS_SYNC_INTERVAL_MS = 30 * 60 * 1000; // 30 мин (под таймфрейм 30m), пишем в БД только при появлении новых закрытых сделок
-const STATS_CACHE_TTL_MS = 60000; // 60 сек кэш живого расчета Binance в памяти сервера
-const DB_STATS_SNAPSHOT_TTL_MS = 6 * 60 * 60 * 1000; // 6 часов кэш архива сделок из PostgreSQL (не будим Neon зря)
+const STATS_CACHE_TTL_MS = 60000; // 60 сек кэш живого расчета в памяти сервера
+const DB_STATS_SNAPSHOT_TTL_MS = 5 * 60 * 1000; // 5 минут кэш снимка БД (обнуляется мгновенно при новых сделках)
 const DB_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
 const DB_ERROR_BACKOFF_MS = 2 * 60 * 1000;
 const TREND_4H_REFRESH_MS = 45 * 60 * 1000;
@@ -1522,12 +1521,10 @@ async function startServer() {
     }
   });
 
-  // Накопленная статистика успешности сделок за 30 мин напрямую из PostgreSQL
-  app.get('/api/stats/30m', requireAuth, async (_req: AuthRequest, res) => {
+  // Единая статистика 30м (Cloud SQL архив + свежие закрытые 30м сделки, идентичная для сайта и Telegram-бота)
+  app.get('/api/stats/30m', async (_req, res) => {
     try {
-      const stats = canUseDb()
-        ? await getCachedDbAll30mStats()
-        : await getCachedAll30mStats();
+      const stats = await getCachedAll30mStats();
       res.json({ stats });
     } catch (error: any) {
       console.error('Failed to fetch 30m trade statistics:', error);
@@ -1590,38 +1587,12 @@ async function startServer() {
             botState.bjConfig,
             {
               getPairStats30m: async (sym) => {
-                if (canUseDb()) {
-                  try {
-                    return await getPairStats30mFromDb(sym);
-                  } catch (err) {
-                    handleDbError('tg:getPairStats30mFromDb', err);
-                  }
-                }
-                const cached = cachedDbStats30m?.data[sym];
-                if (cached) return cached;
+                const all = await getCachedAll30mStats();
+                if (all[sym]) return all[sym]!;
                 return computeReconciledPairStats30m(sym);
               },
               getAllSummary30m: async () => {
-                let all: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
-                if (canUseDb()) {
-                  try {
-                    // Обновляем кэш БД не реже раза в 2 минуты при запросе сводки/топа из ТГ
-                    if (
-                      !cachedDbStats30m ||
-                      Date.now() - cachedDbStats30m.updatedAt > 2 * 60 * 1000
-                    ) {
-                      const freshDb = await getAll30mStatsFromDb();
-                      seedPersistedTradeIds(freshDb);
-                      cachedDbStats30m = { updatedAt: Date.now(), data: freshDb };
-                    }
-                    all = cachedDbStats30m.data;
-                  } catch (err) {
-                    handleDbError('tg:getAll30mStatsFromDb', err);
-                    all = cachedDbStats30m?.data || {};
-                  }
-                } else {
-                  all = await getCachedAll30mStats();
-                }
+                const all = await getCachedAll30mStats();
                 return CRYPTO_ASSETS.map((a) => {
                   const entry = all[a.symbol];
                   return {

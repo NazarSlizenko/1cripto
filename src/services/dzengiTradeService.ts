@@ -207,6 +207,20 @@ function decimalsFromStep(step: number): number {
   return parts[1] ? parts[1].length : 0;
 }
 
+function getTickDecimals(tick: number, maxDecimals: number = 8): number {
+  const stepDec = decimalsFromStep(tick);
+  if (maxDecimals <= 0 && tick < 1) return stepDec;
+  return Math.min(Math.max(maxDecimals, stepDec), 10);
+}
+
+function formatPlainDecimal(value: number, decimals: number): string {
+  if (!isFinite(value)) return '0';
+  const dec = Math.max(0, Math.min(10, decimals));
+  const fixed = value.toFixed(dec);
+  if (!fixed.includes('.')) return fixed;
+  return fixed.replace(/\.?0+$/, '');
+}
+
 function floorToStep(value: number, step: number, maxDecimals: number = 8): number {
   if (!step || step <= 0 || !isFinite(value)) return value;
   const dec = Math.min(maxDecimals, decimalsFromStep(step));
@@ -219,11 +233,49 @@ function floorToStep(value: number, step: number, maxDecimals: number = 8): numb
   return Number(floored.toFixed(dec));
 }
 
-function roundToTick(value: number, tick: number, maxDecimals: number = 6): number {
-  if (!tick || tick <= 0) return value;
-  const dec = Math.min(maxDecimals, decimalsFromStep(tick));
-  const rounded = Math.round(value / tick) * tick;
+function roundToTickDirectional(
+  value: number,
+  tick: number,
+  maxDecimals: number = 8,
+  direction: 'up' | 'down' | 'nearest' = 'nearest'
+): number {
+  if (!tick || tick <= 0 || !isFinite(value)) return value;
+  const dec = getTickDecimals(tick, maxDecimals);
+  const ratio = value / tick;
+  const ticks =
+    direction === 'up'
+      ? Math.ceil(ratio - 1e-9)
+      : direction === 'down'
+      ? Math.floor(ratio + 1e-9)
+      : Math.round(ratio);
+  const rounded = ticks * tick;
   return Number(rounded.toFixed(dec));
+}
+
+export async function fetchDzengiSymbolTicker(
+  dzengiSymbol: string
+): Promise<{ bidPrice: number; askPrice: number; lastPrice: number } | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const res = await fetch(
+      `${getDzengiBaseUrl()}/api/v1/ticker/24hr?symbol=${encodeURIComponent(dzengiSymbol)}`,
+      {
+        headers: { Accept: 'application/json' },
+        signal: controller.signal,
+      }
+    );
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const bidPrice = parseFloat(data?.bidPrice ?? '0') || 0;
+    const askPrice = parseFloat(data?.askPrice ?? '0') || 0;
+    const lastPrice = parseFloat(data?.lastPrice ?? '0') || 0;
+    if (bidPrice <= 0 && askPrice <= 0 && lastPrice <= 0) return null;
+    return { bidPrice, askPrice, lastPrice };
+  } catch {
+    return null;
+  }
 }
 
 function mapDzengiSymbolToAppSymbol(dzSym: string): CryptoSymbol | undefined {
@@ -446,7 +498,10 @@ export async function executeDzengiTradeOrder(
   }
 
   try {
-    const rulesMap = await getDzengiSymbolRulesMap();
+    const [rulesMap, dzTicker] = await Promise.all([
+      getDzengiSymbolRulesMap(),
+      fetchDzengiSymbolTicker(resolved.dzengiSymbol),
+    ]);
     const symRule = rulesMap.get(resolved.dzengiSymbol);
     if (!symRule) {
       return {
@@ -541,10 +596,19 @@ export async function executeDzengiTradeOrder(
       }
     }
 
+    const bidPrice = dzTicker && dzTicker.bidPrice > 0 ? dzTicker.bidPrice : 0;
+    const askPrice = dzTicker && dzTicker.askPrice > 0 ? dzTicker.askPrice : 0;
+    const lastDzPrice = dzTicker && dzTicker.lastPrice > 0 ? dzTicker.lastPrice : 0;
+    const dzExecPrice =
+      input.side === 'BUY'
+        ? askPrice || lastDzPrice
+        : bidPrice || lastDzPrice;
+
     const clampedPct = Math.max(1, Math.min(100, input.maxUsdPercent));
     const marginUsd = Number((usdFree * (clampedPct / 100)).toFixed(2));
     const notionalUsd = Number((marginUsd * effectiveLeverage).toFixed(2));
-    const safePrice = input.currentPrice > 0 ? input.currentPrice : 0;
+    const safePrice =
+      dzExecPrice > 0 ? dzExecPrice : input.currentPrice > 0 ? input.currentPrice : 0;
 
     if (safePrice <= 0) {
       return {
@@ -558,17 +622,41 @@ export async function executeDzengiTradeOrder(
     const rawQty = notionalUsd / safePrice;
     const qty = floorToStep(rawQty, symRule.stepSize, symRule.baseAssetPrecision);
     const actualNotional = Number((qty * safePrice).toFixed(2));
+    const minOrderUsd = Number(
+      Math.max(symRule.minNotional, symRule.minQty * safePrice).toFixed(2)
+    );
 
     if (qty < symRule.minQty || actualNotional < symRule.minNotional) {
+      const neededMarginUsd = minOrderUsd / Math.max(1, effectiveLeverage);
+      const neededPct =
+        usdFree > 0 ? Math.min(100, Math.ceil((neededMarginUsd / usdFree) * 100)) : 100;
+      const reasonMsg =
+        notionalUsd < minOrderUsd
+          ? `Расчётный объём $${notionalUsd.toFixed(2)} (маржа $${marginUsd.toFixed(
+              2
+            )} × ${effectiveLeverage}x) меньше минимума Dzengi для ${
+              resolved.dzengiSymbol
+            }: ~$${minOrderUsd.toFixed(2)} (minQty ${symRule.minQty}). ${
+              neededPct <= 100
+                ? `Увеличьте % сделки минимум до ${neededPct}% или плечо.`
+                : `Нужна позиция от $${minOrderUsd.toFixed(2)}.`
+            }`
+          : `С учётом шага лота (${symRule.stepSize}) объём $${notionalUsd.toFixed(
+              2
+            )} округлился до ${qty} ($${actualNotional.toFixed(
+              2
+            )}), что ниже минимума Dzengi ~$${minOrderUsd.toFixed(2)} (minQty ${symRule.minQty}).`;
+
       return {
         ...baseLog,
+        price: safePrice,
         leverage: effectiveLeverage,
         marginUsd,
-        notionalUsd: actualNotional,
+        notionalUsd,
         quantity: qty,
         id: `dz-skip-${now}-${input.symbol}`,
         status: 'SKIPPED',
-        message: `Объём ${qty} ($${actualNotional.toFixed(2)}) меньше минимума Dzengi (minQty ${symRule.minQty}, minNotional $${symRule.minNotional})`,
+        message: reasonMsg,
       };
     }
 
@@ -576,21 +664,87 @@ export async function executeDzengiTradeOrder(
     let roundedSl: number | undefined;
     let roundedTp: number | undefined;
 
+    // Привязываем % дистанцию SL и TP к реальному bid/ask Dzengi (учитывает спред и разницу котировок Binance/Dzengi)
     if (input.attachSlTp && resolved.effectiveMode === 'LEVERAGE') {
+      const sigRefPrice = input.currentPrice > 0 ? input.currentPrice : safePrice;
+      const tick = symRule.tickSize > 0 ? symRule.tickSize : safePrice * 1e-6;
+      const tickDec = getTickDecimals(tick, symRule.quotePrecision);
+
+      const lowerMarketBound =
+        Math.min(
+          ...[safePrice, bidPrice, askPrice, lastDzPrice].filter((v) => v > 0)
+        ) || safePrice;
+      const upperMarketBound =
+        Math.max(
+          ...[safePrice, bidPrice, askPrice, lastDzPrice].filter((v) => v > 0)
+        ) || safePrice;
+
+      const minSlGapPct = Math.max((symRule.minSLGap ?? 0) / 100, 0.0005);
+      const maxSlGapPct =
+        symRule.maxSLGap && symRule.maxSLGap > 0 ? (symRule.maxSLGap * 0.98) / 100 : 0.45;
+      const minTpGapPct = Math.max((symRule.minTPGap ?? 0) / 100, 0.0005);
+      const maxTpGapPct =
+        symRule.maxTPGap && symRule.maxTPGap > 0 ? (symRule.maxTPGap * 0.98) / 100 : 0.9;
+
       if (typeof input.stopLoss === 'number' && input.stopLoss > 0) {
-        const validSlSide =
-          (input.side === 'BUY' && input.stopLoss < safePrice) ||
-          (input.side === 'SELL' && input.stopLoss > safePrice);
-        if (validSlSide) {
-          roundedSl = roundToTick(input.stopLoss, symRule.tickSize, symRule.quotePrecision);
+        const rawSlPct =
+          input.side === 'BUY' && input.stopLoss < sigRefPrice
+            ? (sigRefPrice - input.stopLoss) / sigRefPrice
+            : input.side === 'SELL' && input.stopLoss > sigRefPrice
+            ? (input.stopLoss - sigRefPrice) / sigRefPrice
+            : 0;
+        if (rawSlPct > 0) {
+          const slPct = Math.min(maxSlGapPct, Math.max(minSlGapPct, rawSlPct));
+          if (input.side === 'BUY') {
+            const rawTargetSl = lowerMarketBound * (1 - slPct);
+            let candidate = roundToTickDirectional(rawTargetSl, tick, tickDec, 'down');
+            if (candidate >= lowerMarketBound) {
+              candidate = roundToTickDirectional(lowerMarketBound - tick, tick, tickDec, 'down');
+            }
+            if (candidate > 0 && candidate < lowerMarketBound) {
+              roundedSl = candidate;
+            }
+          } else {
+            const rawTargetSl = upperMarketBound * (1 + slPct);
+            let candidate = roundToTickDirectional(rawTargetSl, tick, tickDec, 'up');
+            if (candidate <= upperMarketBound) {
+              candidate = roundToTickDirectional(upperMarketBound + tick, tick, tickDec, 'up');
+            }
+            if (candidate > upperMarketBound) {
+              roundedSl = candidate;
+            }
+          }
         }
       }
+
       if (typeof input.targetPrice === 'number' && input.targetPrice > 0) {
-        const validTpSide =
-          (input.side === 'BUY' && input.targetPrice > safePrice) ||
-          (input.side === 'SELL' && input.targetPrice < safePrice);
-        if (validTpSide) {
-          roundedTp = roundToTick(input.targetPrice, symRule.tickSize, symRule.quotePrecision);
+        const rawTpPct =
+          input.side === 'BUY' && input.targetPrice > sigRefPrice
+            ? (input.targetPrice - sigRefPrice) / sigRefPrice
+            : input.side === 'SELL' && input.targetPrice < sigRefPrice
+            ? (sigRefPrice - input.targetPrice) / sigRefPrice
+            : 0;
+        if (rawTpPct > 0) {
+          const tpPct = Math.min(maxTpGapPct, Math.max(minTpGapPct, rawTpPct));
+          if (input.side === 'BUY') {
+            const rawTargetTp = upperMarketBound * (1 + tpPct);
+            let candidate = roundToTickDirectional(rawTargetTp, tick, tickDec, 'up');
+            if (candidate <= upperMarketBound) {
+              candidate = roundToTickDirectional(upperMarketBound + tick, tick, tickDec, 'up');
+            }
+            if (candidate > upperMarketBound) {
+              roundedTp = candidate;
+            }
+          } else {
+            const rawTargetTp = lowerMarketBound * (1 - tpPct);
+            let candidate = roundToTickDirectional(rawTargetTp, tick, tickDec, 'down');
+            if (candidate >= lowerMarketBound) {
+              candidate = roundToTickDirectional(lowerMarketBound - tick, tick, tickDec, 'down');
+            }
+            if (candidate > 0 && candidate < lowerMarketBound) {
+              roundedTp = candidate;
+            }
+          }
         }
       }
     }
@@ -599,6 +753,7 @@ export async function executeDzengiTradeOrder(
       return {
         ...baseLog,
         id: `dz-sim-${now}-${input.symbol}`,
+        price: safePrice,
         leverage: effectiveLeverage,
         marginUsd,
         notionalUsd: actualNotional,
@@ -610,11 +765,17 @@ export async function executeDzengiTradeOrder(
       };
     }
 
+    const qtyDec = Math.min(symRule.baseAssetPrecision, decimalsFromStep(symRule.stepSize));
+    const priceDec = getTickDecimals(
+      symRule.tickSize > 0 ? symRule.tickSize : safePrice * 1e-6,
+      symRule.quotePrecision
+    );
+
     const orderParams: Record<string, string | number | boolean | undefined> = {
       symbol: resolved.dzengiSymbol,
       side: input.side,
       type: 'MARKET',
-      quantity: finalQty,
+      quantity: formatPlainDecimal(finalQty, qtyDec),
     };
 
     if (resolved.effectiveMode === 'LEVERAGE') {
@@ -623,10 +784,10 @@ export async function executeDzengiTradeOrder(
         orderParams.accountId = leverageAccountId;
       }
       if (roundedSl !== undefined) {
-        orderParams.stopLoss = roundedSl;
+        orderParams.stopLoss = formatPlainDecimal(roundedSl, priceDec);
       }
       if (roundedTp !== undefined) {
-        orderParams.takeProfit = roundedTp;
+        orderParams.takeProfit = formatPlainDecimal(roundedTp, priceDec);
       }
     }
 
@@ -636,6 +797,7 @@ export async function executeDzengiTradeOrder(
     return {
       ...baseLog,
       id: `dz-live-${now}-${input.symbol}`,
+      price: safePrice,
       leverage: effectiveLeverage,
       marginUsd,
       notionalUsd: actualNotional,

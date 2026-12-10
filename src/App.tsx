@@ -287,11 +287,12 @@ export default function App() {
     }
   }, []);
 
-  const fetchServerStats30m = useCallback(async (token: string) => {
+  const fetchServerStats30m = useCallback(async (token?: string) => {
     try {
-      const res = await fetch('/api/stats/30m', {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetch(
+        '/api/stats/30m',
+        token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+      );
       if (!res.ok) return;
       const data = await res.json();
       if (data?.stats) {
@@ -302,14 +303,15 @@ export default function App() {
     }
   }, []);
 
-  // Проверка доступности серверного бэкенда
+  // Проверка доступности серверного бэкенда и первичная загрузка 30м статистики из БД
   const [backendChecked, setBackendChecked] = useState(false);
   useEffect(() => {
     fetch('/api/health')
       .then((r) => setHasServerBackend(r.ok))
       .catch(() => setHasServerBackend(false))
       .finally(() => setBackendChecked(true));
-  }, []);
+    fetchServerStats30m();
+  }, [fetchServerStats30m]);
 
   // Подписка на авторизацию Firebase Google Auth (токен хранится только в памяти)
   useEffect(() => {
@@ -358,11 +360,14 @@ export default function App() {
     return () => unsubscribe();
   }, [fetchServerStats30m, fetchDzengiStatus]);
 
-  // Периодическое обновление накопленной 30m статистики и статусов отправки в ТГ из бэкенда раз в 20 сек
+  // Периодическое обновление накопленной 30m статистики раз в 20 сек (и авторизованных статусов при входе)
   useEffect(() => {
-    if (!authUser) return;
     const timer = setInterval(async () => {
       try {
+        if (!authUser) {
+          await fetchServerStats30m();
+          return;
+        }
         const token = await authUser.getIdToken();
         idTokenRef.current = token;
         await Promise.all([fetchServerStats30m(token), fetchDzengiStatus(token)]);
@@ -403,9 +408,9 @@ export default function App() {
     try {
       idTokenRef.current = null;
       await signOut(auth);
-      setDbStats30mBySymbol({});
       setDzengiAccount(null);
       setDzengiPositions([]);
+      fetchServerStats30m();
     } catch {
       // ignore
     }
@@ -1386,12 +1391,12 @@ export default function App() {
     }
   };
 
-  // Отправка конкретного отчета статистики 30м в Telegram с кнопками переключения (приоритет данным из БД)
+  // Отправка конкретного отчета статистики 30м в Telegram с кнопками переключения (идентично сайту и ТГ-боту)
   const handleSendSelectedStatsTelegram = async (
     targetSymbol: CryptoSymbol,
     mode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
   ) => {
-    const pairStats = dbStats30mBySymbol[targetSymbol] || stats30mBySymbol[targetSymbol];
+    const pairStats = stats30mBySymbol[targetSymbol] || dbStats30mBySymbol[targetSymbol];
     if (!pairStats) return;
     const keaStats =
       pairStats.kea_alpha ||
