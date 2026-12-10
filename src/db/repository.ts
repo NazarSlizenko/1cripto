@@ -13,6 +13,7 @@ import {
   CryptoSymbol,
   DEFAULT_DZENGI_TRADE_CONFIG,
   DzengiAutoTradeConfig,
+  DzengiStrategyPositionRecord,
   DzengiTradeExecutionLog,
   ExchangeId,
   KeaConfig,
@@ -21,10 +22,12 @@ import {
   StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
+  SuperTrendConfig,
   TelegramConfig,
   TimeframeId,
 } from '../types/crypto.ts';
 import { DEFAULT_KEA_CONFIG } from '../math/keaAlpha.ts';
+import { DEFAULT_SUPERTREND_CONFIG } from '../math/supertrend.ts';
 import { combineArchivesAndTrades, getMonthKeyFromTs } from '../math/strategyStats.ts';
 
 let monthlyStatsTableEnsured = false;
@@ -110,8 +113,10 @@ export interface PersistedBotConfigPayload {
   strategyConfig: RsiBbStrategyConfig;
   bjConfig: BjBotConfig;
   keaConfig?: KeaConfig;
+  supertrendConfig?: SuperTrendConfig;
   dzengiTradeConfig?: DzengiAutoTradeConfig;
   dzengiLogs?: DzengiTradeExecutionLog[];
+  dzengiStrategyPositions?: DzengiStrategyPositionRecord[];
   telegramConfig: TelegramConfig;
 }
 
@@ -174,20 +179,35 @@ function summarizeTradeRows(
 function extractPersistedConfigs(row: typeof botConfigs.$inferSelect): PersistedBotConfigPayload {
   const rawStrategy = (row.strategyConfig || {}) as RsiBbStrategyConfig & {
     __keaConfig?: KeaConfig;
+    __supertrendConfig?: SuperTrendConfig;
     __dzengiTradeConfig?: DzengiAutoTradeConfig;
     __dzengiLogs?: DzengiTradeExecutionLog[];
+    __dzengiStrategyPositions?: DzengiStrategyPositionRecord[];
   };
-  const { __keaConfig, __dzengiTradeConfig, __dzengiLogs, ...cleanStrategy } = rawStrategy;
+  const {
+    __keaConfig,
+    __supertrendConfig,
+    __dzengiTradeConfig,
+    __dzengiLogs,
+    __dzengiStrategyPositions,
+    ...cleanStrategy
+  } = rawStrategy;
   return {
     exchange: row.exchange as ExchangeId,
     timeframe: row.timeframe as TimeframeId,
     strategyConfig: cleanStrategy,
     bjConfig: row.bjConfig,
     keaConfig: __keaConfig ? { ...DEFAULT_KEA_CONFIG, ...__keaConfig } : DEFAULT_KEA_CONFIG,
+    supertrendConfig: __supertrendConfig
+      ? { ...DEFAULT_SUPERTREND_CONFIG, ...__supertrendConfig }
+      : DEFAULT_SUPERTREND_CONFIG,
     dzengiTradeConfig: __dzengiTradeConfig
       ? { ...DEFAULT_DZENGI_TRADE_CONFIG, ...__dzengiTradeConfig }
       : DEFAULT_DZENGI_TRADE_CONFIG,
     dzengiLogs: Array.isArray(__dzengiLogs) ? __dzengiLogs.slice(0, 30) : [],
+    dzengiStrategyPositions: Array.isArray(__dzengiStrategyPositions)
+      ? __dzengiStrategyPositions.slice(0, 100)
+      : [],
     telegramConfig: row.telegramConfig,
   };
 }
@@ -241,9 +261,13 @@ export async function upsertUserBotConfig(
     const packedStrategyConfig = {
       ...payload.strategyConfig,
       ...(payload.keaConfig ? { __keaConfig: payload.keaConfig } : {}),
+      ...(payload.supertrendConfig ? { __supertrendConfig: payload.supertrendConfig } : {}),
       ...(payload.dzengiTradeConfig ? { __dzengiTradeConfig: payload.dzengiTradeConfig } : {}),
       ...(Array.isArray(payload.dzengiLogs) && payload.dzengiLogs.length > 0
         ? { __dzengiLogs: payload.dzengiLogs.slice(0, 30) }
+        : {}),
+      ...(Array.isArray(payload.dzengiStrategyPositions) && payload.dzengiStrategyPositions.length > 0
+        ? { __dzengiStrategyPositions: payload.dzengiStrategyPositions.slice(0, 100) }
         : {}),
     } as RsiBbStrategyConfig;
 
@@ -319,6 +343,7 @@ export type Symbol30mStatsBundle = {
   rsi_bb: StrategyPairStats;
   bj_bot: StrategyPairStats;
   kea_alpha: StrategyPairStats;
+  supertrend?: StrategyPairStats;
 };
 
 /**
@@ -593,22 +618,27 @@ export async function getAll30mStatsFromDb(): Promise<
       const rsiRows = grouped[`${asset.symbol}:rsi_bb`] || [];
       const bjRows = grouped[`${asset.symbol}:bj_bot`] || [];
       const keaRows = grouped[`${asset.symbol}:kea_alpha`] || [];
+      const stRows = grouped[`${asset.symbol}:supertrend`] || [];
       const rsiArch = groupedArchives[`${asset.symbol}:rsi_bb`] || [];
       const bjArch = groupedArchives[`${asset.symbol}:bj_bot`] || [];
       const keaArch = groupedArchives[`${asset.symbol}:kea_alpha`] || [];
+      const stArch = groupedArchives[`${asset.symbol}:supertrend`] || [];
 
       if (
         rsiRows.length > 0 ||
         bjRows.length > 0 ||
         keaRows.length > 0 ||
+        stRows.length > 0 ||
         rsiArch.length > 0 ||
         bjArch.length > 0 ||
-        keaArch.length > 0
+        keaArch.length > 0 ||
+        stArch.length > 0
       ) {
         result[asset.symbol] = {
           rsi_bb: summarizeTradeRows(asset.symbol, 'rsi_bb', rsiRows, rsiArch),
           bj_bot: summarizeTradeRows(asset.symbol, 'bj_bot', bjRows, bjArch),
           kea_alpha: summarizeTradeRows(asset.symbol, 'kea_alpha', keaRows, keaArch),
+          supertrend: summarizeTradeRows(asset.symbol, 'supertrend', stRows, stArch),
         };
       }
     }
@@ -630,11 +660,12 @@ export async function getPairStats30mFromDb(
       rsi_bb: summarizeTradeRows(symbol, 'rsi_bb', []),
       bj_bot: summarizeTradeRows(symbol, 'bj_bot', []),
       kea_alpha: summarizeTradeRows(symbol, 'kea_alpha', []),
+      supertrend: summarizeTradeRows(symbol, 'supertrend', []),
     };
   }
   try {
     const hasMonthlyTable = await ensureMonthlyStatsTable();
-    const [rsiRows, bjRows, keaRows, archRows] = await Promise.all([
+    const [rsiRows, bjRows, keaRows, stRows, archRows] = await Promise.all([
       db
         .select()
         .from(trades)
@@ -672,6 +703,18 @@ export async function getPairStats30mFromDb(
         )
         .orderBy(desc(trades.exitTimestamp))
         .limit(1000),
+      db
+        .select()
+        .from(trades)
+        .where(
+          and(
+            eq(trades.symbol, symbol),
+            eq(trades.strategyId, 'supertrend'),
+            eq(trades.timeframe, '30m')
+          )
+        )
+        .orderBy(desc(trades.exitTimestamp))
+        .limit(1000),
       hasMonthlyTable
         ? db
             .select()
@@ -684,11 +727,13 @@ export async function getPairStats30mFromDb(
     const rsiArch = archRows.filter((a) => a.strategyId === 'rsi_bb').map(mapMonthlyArchiveRow);
     const bjArch = archRows.filter((a) => a.strategyId === 'bj_bot').map(mapMonthlyArchiveRow);
     const keaArch = archRows.filter((a) => a.strategyId === 'kea_alpha').map(mapMonthlyArchiveRow);
+    const stArch = archRows.filter((a) => a.strategyId === 'supertrend').map(mapMonthlyArchiveRow);
 
     return {
       rsi_bb: summarizeTradeRows(symbol, 'rsi_bb', rsiRows, rsiArch),
       bj_bot: summarizeTradeRows(symbol, 'bj_bot', bjRows, bjArch),
       kea_alpha: summarizeTradeRows(symbol, 'kea_alpha', keaRows, keaArch),
+      supertrend: summarizeTradeRows(symbol, 'supertrend', stRows, stArch),
     };
   } catch (error) {
     console.error('Database query failed (getPairStats30mFromDb):', error);
@@ -815,5 +860,34 @@ export async function updateLatestDzengiLogsInDb(
       .where(eq(botConfigs.id, rows[0].id));
   } catch (error) {
     console.error('Database query failed (updateLatestDzengiLogsInDb):', error);
+  }
+}
+
+export async function updateLatestDzengiStrategyPositionsInDb(
+  positions: DzengiStrategyPositionRecord[]
+): Promise<void> {
+  if (!isDatabaseConfigured()) return;
+  try {
+    const rows = await db
+      .select({ id: botConfigs.id, strategyConfig: botConfigs.strategyConfig })
+      .from(botConfigs)
+      .orderBy(desc(botConfigs.updatedAt))
+      .limit(1);
+
+    if (rows.length === 0) return;
+    const prev = (rows[0].strategyConfig || {}) as RsiBbStrategyConfig & {
+      __dzengiStrategyPositions?: DzengiStrategyPositionRecord[];
+    };
+    await db
+      .update(botConfigs)
+      .set({
+        strategyConfig: {
+          ...prev,
+          __dzengiStrategyPositions: positions.slice(0, 100),
+        } as RsiBbStrategyConfig,
+      })
+      .where(eq(botConfigs.id, rows[0].id));
+  } catch (error) {
+    console.error('Database query failed (updateLatestDzengiStrategyPositionsInDb):', error);
   }
 }

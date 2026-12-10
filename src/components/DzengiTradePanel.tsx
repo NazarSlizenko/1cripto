@@ -57,6 +57,7 @@ interface DzengiTradePanelProps {
 const STRATEGY_LABELS: Record<StrategyId, string> = {
   bj_bot: 'Bj Bot (3Commas)',
   kea_alpha: 'KEA-30m (Kalman)',
+  supertrend: 'SuperTrend (ATR)',
   rsi_bb: 'RSI + Полосы Боллинджера',
 };
 
@@ -580,6 +581,7 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             >
               <option value="bj_bot">{STRATEGY_LABELS.bj_bot}</option>
               <option value="kea_alpha">{STRATEGY_LABELS.kea_alpha}</option>
+              <option value="supertrend">{STRATEGY_LABELS.supertrend}</option>
               <option value="rsi_bb">{STRATEGY_LABELS.rsi_bb}</option>
             </select>
           </div>
@@ -738,11 +740,16 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
 
       {/* Блок 4: Активные правила */}
       <div className="rounded-xl border border-white/[0.08] bg-[#0B0E14] overflow-hidden">
-        <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
-          <span className="text-xs font-semibold text-white">
-            Активные правила ({config.rules.length})
-          </span>
-          <span className="text-[10px] text-slate-400">
+        <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between gap-2">
+          <div>
+            <span className="text-xs font-semibold text-white">
+              Активные правила ({config.rules.length})
+            </span>
+            <div className="text-[10px] text-slate-500">
+              Макс. 1 открытая сделка по паре внутри каждой стратегии
+            </div>
+          </div>
+          <span className="text-[10px] text-slate-400 shrink-0">
             {config.dryRun ? 'Тест-режим' : 'Боевой режим'}
           </span>
         </div>
@@ -763,6 +770,8 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
                           ? 'Bj Bot'
                           : rule.strategyId === 'kea_alpha'
                           ? 'KEA-30m'
+                          : rule.strategyId === 'supertrend'
+                          ? 'SuperTrend'
                           : 'RSI+BB'}
                       </span>
                       <span className="text-slate-500">·</span>
@@ -846,8 +855,19 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             {positions.map((pos) => (
               <div key={pos.positionId} className="p-3 flex items-center justify-between gap-2 text-[11px]">
                 <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2 font-mono tabular-nums">
+                  <div className="flex items-center gap-2 flex-wrap font-mono tabular-nums">
                     <span className="font-sans font-semibold text-white">{pos.symbol}</span>
+                    {pos.strategyId && (
+                      <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-sans text-[10px] font-medium">
+                        {pos.strategyId === 'bj_bot'
+                          ? 'Bj Bot'
+                          : pos.strategyId === 'kea_alpha'
+                          ? 'KEA-30m'
+                          : pos.strategyId === 'supertrend'
+                          ? 'SuperTrend'
+                          : 'RSI+BB'}
+                      </span>
+                    )}
                     <span className={pos.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>
                       {pos.side}
                     </span>

@@ -20,11 +20,13 @@ import {
   StatsPeriodFilter,
   StrategyId,
   StrategyPairStats,
+  SuperTrendConfig,
   TimeframeId,
 } from '../types/crypto';
 import { calculateATR, computeIndicators } from './indicators';
 import { calculateBjMA } from './bjBot';
 import { computeKeaAlphaSeries, DEFAULT_KEA_CONFIG } from './keaAlpha';
+import { computeSuperTrendSeries, DEFAULT_SUPERTREND_CONFIG } from './supertrend';
 import {
   get4hTrendAtTimestamp,
   isSignalAllowedBy4hTrend,
@@ -44,7 +46,9 @@ function buildPairStatsSummary(
       ? '1. RSI + Полосы Боллинджера'
       : strategyId === 'bj_bot'
       ? '2. Bj Bot (3Commas Bot)'
-      : '3. KEA-30m (Kalman-Entropy)';
+      : strategyId === 'kea_alpha'
+      ? '3. KEA-30m (Kalman-Entropy)'
+      : '4. SuperTrend (ATR)';
 
   const totalTrades = trades.length;
   const wins = trades.filter((t) => t.isWin);
@@ -143,7 +147,9 @@ export function combineArchivesAndTrades(
       ? '1. RSI + Полосы Боллинджера'
       : strategyId === 'bj_bot'
       ? '2. Bj Bot (3Commas Bot)'
-      : '3. KEA-30m (Kalman-Entropy)';
+      : strategyId === 'kea_alpha'
+      ? '3. KEA-30m (Kalman-Entropy)'
+      : '4. SuperTrend (ATR)';
 
   const archivedKeys = new Set(includedArchives.map((a) => a.monthKey));
   const unarchivedAsc = rawTradesAsc.filter(
@@ -1085,6 +1091,34 @@ export function evaluateKeaAlphaStats30m(
 }
 
 /**
+ * Расчет статистики успешности сделок для Стратегии №4: SuperTrend (ATR Flip)
+ */
+export function evaluateSuperTrendStats30m(
+  candles: Candle[],
+  indicators: Indicators[],
+  config: SuperTrendConfig = DEFAULT_SUPERTREND_CONFIG,
+  symbol: CryptoSymbol,
+  timeframe: TimeframeId = '30m',
+  trend4hTimeline?: Trend4hTimelinePoint[]
+): StrategyPairStats {
+  if (candles.length < 20 || indicators.length !== candles.length) {
+    return buildPairStatsSummary(symbol, 'supertrend', timeframe, []);
+  }
+  const sim = computeSuperTrendSeries(
+    candles,
+    indicators,
+    { ...config, enabled: true },
+    timeframe,
+    symbol,
+    { trend4hTimeline }
+  );
+  return buildPairStatsSummary(symbol, 'supertrend', timeframe, sim.trades, {
+    startTs: candles[0]?.timestamp,
+    endTs: candles[candles.length - 1]?.timestamp,
+  });
+}
+
+/**
  * Универсальная функция расчета статистики по свечам 30m
  */
 export function evaluateStrategyStats(
@@ -1095,7 +1129,8 @@ export function evaluateStrategyStats(
   strategyId: StrategyId,
   timeframe: TimeframeId = '30m',
   trend4hTimeline?: Trend4hTimelinePoint[],
-  keaConfig: KeaConfig = DEFAULT_KEA_CONFIG
+  keaConfig: KeaConfig = DEFAULT_KEA_CONFIG,
+  supertrendConfig: SuperTrendConfig = DEFAULT_SUPERTREND_CONFIG
 ): StrategyPairStats {
   const indList = computeIndicators(candles, {
     rsiPeriod: strategyConfig.rsiPeriod,
@@ -1118,6 +1153,16 @@ export function evaluateStrategyStats(
       candles,
       indList,
       keaConfig,
+      symbol,
+      timeframe,
+      trend4hTimeline
+    );
+  }
+  if (strategyId === 'supertrend') {
+    return evaluateSuperTrendStats30m(
+      candles,
+      indList,
+      supertrendConfig,
       symbol,
       timeframe,
       trend4hTimeline
@@ -1162,7 +1207,9 @@ export function formatTelegramStrategyStatsReport(stats: StrategyPairStats): str
       ? 'RSI+BB'
       : stats.strategyId === 'bj_bot'
       ? 'Bj Bot'
-      : 'KEA-30m';
+      : stats.strategyId === 'kea_alpha'
+      ? 'KEA-30m'
+      : 'SuperTrend';
 
   return [
     `📊 <b>${getAssetPairLabel(stats.symbol)} · ${stratShort} (${stats.timeframe})</b>`,
@@ -1185,11 +1232,17 @@ export function formatTelegramStrategyStatsReport(stats: StrategyPairStats): str
 export function formatTelegramBothStrategiesReport(
   rsiStats: StrategyPairStats,
   bjStats: StrategyPairStats,
-  keaStats?: StrategyPairStats
+  keaStats?: StrategyPairStats,
+  stStats?: StrategyPairStats
 ): string {
   const rsiSign = rsiStats.totalPnlPercent >= 0 ? '+' : '';
   const bjSign = bjStats.totalPnlPercent >= 0 ? '+' : '';
-  const candidates = [rsiStats, bjStats, ...(keaStats ? [keaStats] : [])];
+  const candidates = [
+    rsiStats,
+    bjStats,
+    ...(keaStats ? [keaStats] : []),
+    ...(stStats ? [stStats] : []),
+  ];
   const leader = [...candidates].sort((a, b) => {
     if (Math.abs(b.winRate - a.winRate) > 0.5) return b.winRate - a.winRate;
     return b.totalPnlPercent - a.totalPnlPercent;
@@ -1219,6 +1272,15 @@ export function formatTelegramBothStrategiesReport(
     );
   }
 
+  if (stStats) {
+    const stSign = stStats.totalPnlPercent >= 0 ? '+' : '';
+    lines.push(
+      ``,
+      `<b>SuperTrend</b> · WR <b>${stStats.winRate.toFixed(1)}%</b> (${stStats.winningTrades}W/${stStats.losingTrades}L)`,
+      `   PnL <b>${stSign}${stStats.totalPnlPercent.toFixed(2)}%</b> · PF ${stStats.profitFactor.toFixed(2)}`
+    );
+  }
+
   lines.push(``, `🏆 Лидер: <b>${leader.strategyTitle}</b>`);
   return lines.join('\n');
 }
@@ -1227,17 +1289,25 @@ export function formatTelegramBothStrategiesReport(
  * Сводка успешности по всем валютам на интервале 30m для Telegram
  */
 export function formatTelegramAllCoinsSummary(
-  rows: { rsi: StrategyPairStats; bj: StrategyPairStats; kea?: StrategyPairStats }[]
+  rows: {
+    rsi: StrategyPairStats;
+    bj: StrategyPairStats;
+    kea?: StrategyPairStats;
+    st?: StrategyPairStats;
+  }[]
 ): string {
   const ref = rows[0]?.bj || rows[0]?.rsi;
   const periodLabel = formatStatsPeriodLabel(ref?.periodStartTimestamp, ref?.periodEndTimestamp);
-  const lines = rows.map(({ rsi, bj, kea }) => {
+  const lines = rows.map(({ rsi, bj, kea, st }) => {
     const rPnl = `${rsi.totalPnlPercent >= 0 ? '+' : ''}${rsi.totalPnlPercent.toFixed(1)}%`;
     const bPnl = `${bj.totalPnlPercent >= 0 ? '+' : ''}${bj.totalPnlPercent.toFixed(1)}%`;
     const kPart = kea
       ? ` · KEA <b>${kea.winRate.toFixed(0)}%</b> (${kea.totalPnlPercent >= 0 ? '+' : ''}${kea.totalPnlPercent.toFixed(1)}%)`
       : '';
-    return `• <b>${getAssetPairLabel(rsi.symbol)}</b>\n  RSI <b>${rsi.winRate.toFixed(0)}%</b> (${rPnl}) · Bj <b>${bj.winRate.toFixed(0)}%</b> (${bPnl})${kPart}`;
+    const sPart = st
+      ? ` · ST <b>${st.winRate.toFixed(0)}%</b> (${st.totalPnlPercent >= 0 ? '+' : ''}${st.totalPnlPercent.toFixed(1)}%)`
+      : '';
+    return `• <b>${getAssetPairLabel(rsi.symbol)}</b>\n  RSI <b>${rsi.winRate.toFixed(0)}%</b> (${rPnl}) · Bj <b>${bj.winRate.toFixed(0)}%</b> (${bPnl})${kPart}${sPart}`;
   });
 
   return [

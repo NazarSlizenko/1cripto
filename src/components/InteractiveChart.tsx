@@ -19,6 +19,8 @@ import {
   KeaConfig,
   RsiBbStrategyConfig,
   StrategySignalEvent,
+  SuperTrendBarPoint,
+  SuperTrendConfig,
   TimeframeId,
 } from '../types/crypto';
 import {
@@ -41,6 +43,7 @@ interface InteractiveChartProps {
   indicators: Indicators[];
   bjBars: BjBotBarPoint[];
   keaBars: KeaBarPoint[];
+  supertrendBars: SuperTrendBarPoint[];
   signals: StrategySignalEvent[];
   strategyConfig: RsiBbStrategyConfig;
   onUpdateStrategy: (cfg: RsiBbStrategyConfig) => void;
@@ -48,6 +51,8 @@ interface InteractiveChartProps {
   onUpdateBjConfig: (cfg: BjBotConfig) => void;
   keaConfig: KeaConfig;
   onUpdateKeaConfig: (cfg: KeaConfig) => void;
+  supertrendConfig: SuperTrendConfig;
+  onUpdateSupertrendConfig: (cfg: SuperTrendConfig) => void;
   timeframe: TimeframeId;
   onTimeframeChange: (tf: TimeframeId) => void;
 }
@@ -83,6 +88,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   indicators,
   bjBars,
   keaBars,
+  supertrendBars,
   signals,
   strategyConfig,
   onUpdateStrategy,
@@ -90,6 +96,8 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   onUpdateBjConfig,
   keaConfig,
   onUpdateKeaConfig,
+  supertrendConfig,
+  onUpdateSupertrendConfig,
   timeframe,
   onTimeframeChange,
 }) => {
@@ -97,6 +105,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   const [showBB, setShowBB] = useState(true);
   const [showBjBot, setShowBjBot] = useState(true); // 3Commas Bot / Bj Bot
   const [showKeaAlpha, setShowKeaAlpha] = useState(true); // KEA-30m (Kalman + 24h VWAP)
+  const [showSuperTrend, setShowSuperTrend] = useState(true); // SuperTrend (ATR)
   const [showEmaFast, setShowEmaFast] = useState(false); // EMA 9 & 21
   const [showEmaSlow, setShowEmaSlow] = useState(false); // EMA 50 & 200
   const [showVolume, setShowVolume] = useState(true);
@@ -109,7 +118,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   const [isCryptoMenuOpen, setIsCryptoMenuOpen] = useState(false);
   const [isIndicatorsMenuOpen, setIsIndicatorsMenuOpen] = useState(false);
   const [expandedSettingsId, setExpandedSettingsId] = useState<
-    'bb' | 'bj' | 'rsi' | 'kea' | null
+    'bb' | 'bj' | 'rsi' | 'kea' | 'st' | null
   >(null);
   const [showLegendHelp, setShowLegendHelp] = useState(false);
 
@@ -163,6 +172,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   const visibleIndicators = indicators.slice(startIndex, endIndex);
   const visibleBjBars = bjBars.slice(startIndex, endIndex);
   const visibleKeaBars = keaBars.slice(startIndex, endIndex);
+  const visibleSupertrendBars = supertrendBars.slice(startIndex, endIndex);
 
   const currentSymbolSignals = signals.filter((s) => s.symbol === symbol);
   const signalMap = new Map<number, StrategySignalEvent[]>();
@@ -397,6 +407,15 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
       if (!isNaN(ind.bbLower) && ind.bbLower < rawMinPrice) rawMinPrice = ind.bbLower;
       if (!isNaN(ind.bbUpper) && ind.bbUpper > rawMaxPrice) rawMaxPrice = ind.bbUpper;
     }
+
+    const stBar = visibleSupertrendBars[idx];
+    if (showSuperTrend && stBar) {
+      const stVal = stBar.trend === 1 ? stBar.up : stBar.dn;
+      if (Number.isFinite(stVal) && stVal > 0) {
+        if (stVal < rawMinPrice) rawMinPrice = stVal;
+        if (stVal > rawMaxPrice) rawMaxPrice = stVal;
+      }
+    }
   });
 
   const baseSpan = Math.max(rawMaxPrice * 0.002, (rawMaxPrice - rawMinPrice) * 1.14);
@@ -518,6 +537,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   const hoveredCandle = visibleCandles[activeIndex];
   const hoveredInd = visibleIndicators[activeIndex];
   const hoveredKeaBar = visibleKeaBars[activeIndex];
+  const hoveredStBar = visibleSupertrendBars[activeIndex];
   const hoveredSignals = hoveredCandle
     ? signalMap.get(hoveredCandle.timestamp) || []
     : [];
@@ -544,6 +564,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     (showBB ? 1 : 0) +
     (showBjBot ? 1 : 0) +
     (showKeaAlpha ? 1 : 0) +
+    (showSuperTrend ? 1 : 0) +
     (showEmaFast ? 1 : 0) +
     (showEmaSlow ? 1 : 0) +
     (showVolume ? 1 : 0) +
@@ -1381,6 +1402,162 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                   )}
                 </div>
 
+                {/* 3c. SuperTrend */}
+                <div className="rounded-lg border border-white/[0.07] bg-[#0B0E14] p-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !showSuperTrend;
+                        setShowSuperTrend(next);
+                        onUpdateSupertrendConfig({ ...supertrendConfig, enabled: next });
+                      }}
+                      className="flex-1 flex items-center gap-2 text-left"
+                    >
+                      <span
+                        className={`w-4 h-4 rounded flex items-center justify-center shrink-0 transition-colors ${
+                          showSuperTrend
+                            ? 'bg-orange-400 text-slate-950'
+                            : 'border border-white/20 bg-[#161B24]'
+                        }`}
+                      >
+                        {showSuperTrend && <Check className="w-3 h-3" />}
+                      </span>
+                      <div>
+                        <div className="font-semibold text-slate-100">
+                          SuperTrend (ATR Flip)
+                        </div>
+                        <div className="text-[10px] font-mono text-slate-400">
+                          ATR({supertrendConfig.periods}) ×{supertrendConfig.multiplier.toFixed(1)} · {supertrendConfig.changeAtr ? 'RMA' : 'SMA'}
+                        </div>
+                      </div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedSettingsId(expandedSettingsId === 'st' ? null : 'st')
+                      }
+                      className={`p-1.5 rounded-md transition-colors ${
+                        expandedSettingsId === 'st'
+                          ? 'bg-[#222936] text-orange-400'
+                          : 'text-slate-400 hover:text-white hover:bg-white/[0.06]'
+                      }`}
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  {expandedSettingsId === 'st' && (
+                    <div className="mt-2.5 pt-2.5 border-t border-white/[0.07] space-y-2">
+                      <div>
+                        <div className="flex justify-between text-[11px] mb-1">
+                          <span className="text-slate-400">ATR Период:</span>
+                          <span className="font-mono font-semibold text-slate-200">
+                            {supertrendConfig.periods}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={5}
+                          max={30}
+                          step={1}
+                          value={supertrendConfig.periods}
+                          onChange={(e) =>
+                            onUpdateSupertrendConfig({
+                              ...supertrendConfig,
+                              periods: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-orange-400 h-1.5 bg-white/10 rounded-lg cursor-pointer"
+                        />
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-[11px] mb-1">
+                          <span className="text-slate-400">ATR Множитель:</span>
+                          <span className="font-mono font-semibold text-slate-200">
+                            {supertrendConfig.multiplier.toFixed(1)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={1.0}
+                          max={6.0}
+                          step={0.1}
+                          value={supertrendConfig.multiplier}
+                          onChange={(e) =>
+                            onUpdateSupertrendConfig({
+                              ...supertrendConfig,
+                              multiplier: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-orange-400 h-1.5 bg-white/10 rounded-lg cursor-pointer"
+                        />
+                      </div>
+
+                      <div className="pt-1.5 border-t border-white/[0.07] space-y-1.5">
+                        <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
+                          <span>Метод ATR Уайлдера (RMA)</span>
+                          <input
+                            type="checkbox"
+                            checked={supertrendConfig.changeAtr}
+                            onChange={(e) =>
+                              onUpdateSupertrendConfig({
+                                ...supertrendConfig,
+                                changeAtr: e.target.checked,
+                              })
+                            }
+                            className="accent-orange-400 rounded"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
+                          <span>Заливка канала (Highlighting)</span>
+                          <input
+                            type="checkbox"
+                            checked={supertrendConfig.highlighting}
+                            onChange={(e) =>
+                              onUpdateSupertrendConfig({
+                                ...supertrendConfig,
+                                highlighting: e.target.checked,
+                              })
+                            }
+                            className="accent-orange-400 rounded"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
+                          <span>Окраска свечей (Bar Coloring)</span>
+                          <input
+                            type="checkbox"
+                            checked={supertrendConfig.barColoring}
+                            onChange={(e) =>
+                              onUpdateSupertrendConfig({
+                                ...supertrendConfig,
+                                barColoring: e.target.checked,
+                              })
+                            }
+                            className="accent-orange-400 rounded"
+                          />
+                        </label>
+                        <label className="flex items-center justify-between text-[11px] text-slate-300 cursor-pointer">
+                          <span>Фильтр тренда 4h EMA 200</span>
+                          <input
+                            type="checkbox"
+                            checked={supertrendConfig.use4hTrendFilter}
+                            onChange={(e) =>
+                              onUpdateSupertrendConfig({
+                                ...supertrendConfig,
+                                use4hTrendFilter: e.target.checked,
+                              })
+                            }
+                            className="accent-orange-400 rounded"
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
                 {/* Остальные индикаторы */}
                 <div className="divide-y divide-white/[0.06] rounded-lg border border-white/[0.07] bg-[#0B0E14] overflow-hidden">
                   <button
@@ -1578,12 +1755,32 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                     </span>
                   </>
                 )}
+                {showSuperTrend && hoveredStBar && (
+                  <>
+                    <span className="text-slate-600">·</span>
+                    <span
+                      className={
+                        hoveredStBar.trend === 1 ? 'text-emerald-400' : 'text-rose-400'
+                      }
+                    >
+                      <span className="font-sans">SuperTrend: </span>
+                      <span className="font-sans font-medium">
+                        {hoveredStBar.trend === 1 ? '↑ Лонг' : '↓ Шорт'}
+                      </span>{' '}
+                      (${formatCryptoPrice(hoveredStBar.trend === 1 ? hoveredStBar.up : hoveredStBar.dn, symbol)})
+                    </span>
+                  </>
+                )}
                 {hoveredSignals.map((hs) => {
                   const badgeLabel =
                     hs.type === 'OVERSOLD_BUY'
                       ? 'BUY'
                       : hs.type === 'OVERBOUGHT_SELL'
                       ? 'SELL'
+                      : hs.type === 'ST LONG'
+                      ? 'ST BUY'
+                      : hs.type === 'ST SHORT'
+                      ? 'ST SELL'
                       : hs.type;
                   const colorClass =
                     hs.type === 'OVERSOLD_BUY'
@@ -1602,6 +1799,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                       ? 'text-pink-400 font-semibold'
                       : hs.type === 'KEA EXIT'
                       ? 'text-yellow-300 font-semibold'
+                      : hs.type === 'ST LONG'
+                      ? 'text-emerald-400 font-semibold'
+                      : hs.type === 'ST SHORT'
+                      ? 'text-slate-100 font-semibold'
                       : 'text-emerald-400 font-semibold';
                   return (
                     <React.Fragment key={hs.id}>
@@ -1653,6 +1854,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                     VWAP
                   </span>
                 </>
+              )}
+              {showSuperTrend && (
+                <span className="flex items-center gap-1">
+                  <span className="w-2.5 h-[2px] bg-orange-400 inline-block" />
+                  SuperTrend
+                </span>
               )}
             </div>
             <button
@@ -1946,6 +2153,60 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
               </g>
             )}
 
+            {/* Стратегия №4: SuperTrend (ATR + Highlighting) */}
+            {showSuperTrend && visibleSupertrendBars.length > 0 && (
+              <g>
+                {visibleSupertrendBars.map((bar, idx) => {
+                  const prevBar = idx > 0 ? visibleSupertrendBars[idx - 1] : null;
+                  const x1 = idx > 0 ? getX(idx - 1) : getX(idx) - slotWidth * 0.45;
+                  const x2 = getX(idx);
+                  const bandVal = bar.trend === 1 ? bar.up : bar.dn;
+                  const prevBandVal = prevBar
+                    ? prevBar.trend === 1
+                      ? prevBar.up
+                      : prevBar.dn
+                    : bandVal;
+                  const sameTrend = prevBar !== null && prevBar.trend === bar.trend;
+                  const isFlipUp = prevBar !== null && prevBar.trend === -1 && bar.trend === 1;
+                  const isFlipDown = prevBar !== null && prevBar.trend === 1 && bar.trend === -1;
+                  const trendColor = bar.trend === 1 ? '#10B981' : '#F43F5E';
+
+                  return (
+                    <g key={`st-bar-${idx}`}>
+                      {supertrendConfig.highlighting && sameTrend && prevBar && (
+                        <polygon
+                          points={`${x1},${getY(prevBar.ohlc4)} ${x2},${getY(bar.ohlc4)} ${x2},${getY(bandVal)} ${x1},${getY(prevBandVal)}`}
+                          fill={trendColor}
+                          fillOpacity="0.08"
+                        />
+                      )}
+                      {sameTrend && (
+                        <line
+                          x1={x1}
+                          y1={getY(prevBandVal)}
+                          x2={x2}
+                          y2={getY(bandVal)}
+                          stroke={trendColor}
+                          strokeWidth="1.9"
+                          strokeLinecap="round"
+                        />
+                      )}
+                      {(isFlipUp || isFlipDown) && (
+                        <circle
+                          cx={x2}
+                          cy={getY(isFlipUp ? bar.up : bar.dn)}
+                          r="3.1"
+                          fill={isFlipUp ? '#10B981' : '#F43F5E'}
+                          stroke="#0B0E14"
+                          strokeWidth="1"
+                        />
+                      )}
+                    </g>
+                  );
+                })}
+              </g>
+            )}
+
             {/* Быстрые EMA 9 и EMA 21 */}
             {showEmaFast && (
               <g>
@@ -1985,7 +2246,11 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             {/* Японские свечи */}
             {visibleCandles.map((c, idx) => {
               const x = getX(idx);
-              const isBull = c.close >= c.open;
+              const stBar =
+                showSuperTrend && supertrendConfig.barColoring
+                  ? visibleSupertrendBars[idx]
+                  : undefined;
+              const isBull = stBar ? stBar.trend === 1 : c.close >= c.open;
               const color = isBull ? '#10B981' : '#F43F5E';
               const highY = getY(c.high);
               const lowY = getY(c.low);
@@ -2034,6 +2299,8 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                       else if (sig.type === 'KEA LONG') guideColor = '#D946EF';
                       else if (sig.type === 'KEA SHORT') guideColor = '#EC4899';
                       else if (sig.type === 'KEA EXIT') guideColor = '#EAB308';
+                      else if (sig.type === 'ST LONG') guideColor = '#10B981';
+                      else if (sig.type === 'ST SHORT') guideColor = '#E2E8F0';
                       return (
                         <line
                           key={`sig-line-${c.timestamp}-${sig.id}`}
@@ -2079,6 +2346,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                       sig.type === 'LONG' ||
                       sig.type === 'S EXIT' ||
                       sig.type === 'KEA LONG' ||
+                      sig.type === 'ST LONG' ||
                       isKeaShortExit;
 
                     const stackOffset = isBelow ? belowCount * 22 : aboveCount * 22;
@@ -2145,6 +2413,16 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                       textColor = '#090B0E';
                       labelText = 'KEA EXIT';
                       boxWidth = 48;
+                    } else if (sig.type === 'ST LONG') {
+                      badgeColor = '#10B981';
+                      textColor = '#090B0E';
+                      labelText = 'ST BUY';
+                      boxWidth = 42;
+                    } else if (sig.type === 'ST SHORT') {
+                      badgeColor = '#E2E8F0';
+                      textColor = '#090B0E';
+                      labelText = 'ST SELL';
+                      boxWidth = 46;
                     }
 
                     const clampedX = Math.max(
@@ -2426,6 +2704,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                         ? '#EC4899'
                         : sig.type === 'KEA EXIT'
                         ? '#EAB308'
+                        : sig.type === 'ST LONG'
+                        ? '#10B981'
+                        : sig.type === 'ST SHORT'
+                        ? '#E2E8F0'
                         : '#14B8A6';
                     return (
                       <circle

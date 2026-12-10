@@ -25,6 +25,7 @@ import {
   StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
+  SuperTrendConfig,
   TelegramConfig,
   TimeframeId,
   Trend4hInfo,
@@ -67,6 +68,8 @@ interface RightControlPanelProps {
   onUpdateBjConfig: (cfg: BjBotConfig) => void;
   keaConfig: KeaConfig;
   onUpdateKeaConfig: (cfg: KeaConfig) => void;
+  supertrendConfig: SuperTrendConfig;
+  onUpdateSupertrendConfig: (cfg: SuperTrendConfig) => void;
   telegramConfig: TelegramConfig;
   onUpdateTelegram: (cfg: TelegramConfig) => void;
   onSendTestTelegram: () => Promise<void>;
@@ -74,7 +77,7 @@ interface RightControlPanelProps {
   onSendTelegramStatsMenu: () => Promise<void>;
   onSendSelectedStatsTelegram: (
     targetSymbol: CryptoSymbol,
-    mode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
+    mode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both'
   ) => Promise<void>;
   isSendingTelegram: boolean;
   telegramFeedback: { type: 'success' | 'error'; message: string } | null;
@@ -82,7 +85,12 @@ interface RightControlPanelProps {
   stats30mBySymbol: Partial<
     Record<
       CryptoSymbol,
-      { rsi_bb: StrategyPairStats; bj_bot: StrategyPairStats; kea_alpha?: StrategyPairStats }
+      {
+        rsi_bb: StrategyPairStats;
+        bj_bot: StrategyPairStats;
+        kea_alpha?: StrategyPairStats;
+        supertrend?: StrategyPairStats;
+      }
     >
   >;
   trend4hBySymbol?: Partial<Record<CryptoSymbol, Trend4hInfo>>;
@@ -117,8 +125,8 @@ interface RightControlPanelProps {
   onCloseDzengiPosition: (positionId: string) => Promise<void>;
   activeTab?: 'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals';
   onTabChange?: (tab: 'strategy' | 'trading' | 'stats30m' | 'telegram' | 'signals') => void;
-  selectedStatsStrategy?: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both';
-  onSelectStatsStrategy?: (s: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both') => void;
+  selectedStatsStrategy?: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both';
+  onSelectStatsStrategy?: (s: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both') => void;
   statsPeriod?: StatsPeriodFilter;
   onChangeStatsPeriod?: (p: StatsPeriodFilter) => void;
   customRange?: CustomStatsDateRange;
@@ -128,7 +136,7 @@ interface RightControlPanelProps {
 interface ToggleSwitchProps {
   checked: boolean;
   onChange: (next: boolean) => void;
-  accent?: 'sky' | 'fuchsia';
+  accent?: 'sky' | 'fuchsia' | 'orange';
   ariaLabel: string;
 }
 
@@ -138,7 +146,12 @@ const ToggleSwitch: React.FC<ToggleSwitchProps> = ({
   accent = 'sky',
   ariaLabel,
 }) => {
-  const activeBg = accent === 'fuchsia' ? 'bg-fuchsia-500' : 'bg-sky-500';
+  const activeBg =
+    accent === 'fuchsia'
+      ? 'bg-fuchsia-500'
+      : accent === 'orange'
+      ? 'bg-orange-400'
+      : 'bg-sky-500';
   return (
     <button
       type="button"
@@ -178,6 +191,8 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   onUpdateBjConfig,
   keaConfig,
   onUpdateKeaConfig,
+  supertrendConfig,
+  onUpdateSupertrendConfig,
   telegramConfig,
   onUpdateTelegram,
   onSendTestTelegram,
@@ -227,15 +242,17 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
   const [showTgHelp, setShowTgHelp] = useState(false);
   const [isCoinDropdownOpen, setIsCoinDropdownOpen] = useState(false);
   const [expandedStrategyInfo, setExpandedStrategyInfo] = useState<
-    'rsi_bb' | 'bj_bot' | 'kea_alpha' | null
+    'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | null
   >(null);
 
   // Состояние фильтров в разделе «Статистика 30м»
   const [internalStatsStrategy, setInternalStatsStrategy] = useState<
-    'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
+    'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both'
   >('rsi_bb');
   const selectedStatsStrategy = controlledStatsStrategy ?? internalStatsStrategy;
-  const setSelectedStatsStrategy = (s: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both') => {
+  const setSelectedStatsStrategy = (
+    s: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both'
+  ) => {
     setInternalStatsStrategy(s);
     onSelectStatsStrategy?.(s);
   };
@@ -327,6 +344,9 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
         kea_alpha: rawActivePairStats.kea_alpha
           ? filterPairStatsByPeriod(rawActivePairStats.kea_alpha, statsPeriod, nowMs, customRange)
           : undefined,
+        supertrend: rawActivePairStats.supertrend
+          ? filterPairStatsByPeriod(rawActivePairStats.supertrend, statsPeriod, nowMs, customRange)
+          : undefined,
       }
     : undefined;
   const currentSingleStats: StrategyPairStats | undefined =
@@ -334,12 +354,16 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
       ? activePairStats?.bj_bot
       : selectedStatsStrategy === 'kea_alpha'
       ? activePairStats?.kea_alpha
+      : selectedStatsStrategy === 'supertrend'
+      ? activePairStats?.supertrend
       : activePairStats?.rsi_bb;
   const rawSingleStats: StrategyPairStats | undefined =
     selectedStatsStrategy === 'bj_bot'
       ? rawActivePairStats?.bj_bot
       : selectedStatsStrategy === 'kea_alpha'
       ? rawActivePairStats?.kea_alpha
+      : selectedStatsStrategy === 'supertrend'
+      ? rawActivePairStats?.supertrend
       : rawActivePairStats?.rsi_bb;
   const activePeriodLabel = formatStatsPeriodLabel(
     currentSingleStats?.periodStartTimestamp ?? activePairStats?.bj_bot.periodStartTimestamp,
@@ -353,23 +377,30 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
     const keaM = rawActivePairStats.kea_alpha
       ? groupPairStatsByMonth(rawActivePairStats.kea_alpha)
       : [];
+    const stM = rawActivePairStats.supertrend
+      ? groupPairStatsByMonth(rawActivePairStats.supertrend)
+      : [];
     const keys = Array.from(
       new Set([
         ...rsiM.map((m) => m.monthKey),
         ...bjM.map((m) => m.monthKey),
         ...keaM.map((m) => m.monthKey),
+        ...stM.map((m) => m.monthKey),
       ])
     ).sort((a, b) => b.localeCompare(a));
     return keys.map((key) => {
       const rRow = rsiM.find((m) => m.monthKey === key);
       const bRow = bjM.find((m) => m.monthKey === key);
       const kRow = keaM.find((m) => m.monthKey === key);
+      const sRow = stM.find((m) => m.monthKey === key);
       return {
         monthKey: key,
-        monthLabel: rRow?.monthLabel || bRow?.monthLabel || kRow?.monthLabel || key,
+        monthLabel:
+          rRow?.monthLabel || bRow?.monthLabel || kRow?.monthLabel || sRow?.monthLabel || key,
         rsi: rRow?.stats,
         bj: bRow?.stats,
         kea: kRow?.stats,
+        st: sRow?.stats,
       };
     });
   })();
@@ -982,6 +1013,104 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Стратегия №4: SuperTrend (ATR) */}
+            <div>
+              <div className="flex items-start justify-between p-3.5 gap-3">
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold text-white">
+                      4. SuperTrend (ATR Flip)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedStrategyInfo(
+                          expandedStrategyInfo === 'supertrend' ? null : 'supertrend'
+                        )
+                      }
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-medium flex items-center gap-1 transition-colors shrink-0 ${
+                        expandedStrategyInfo === 'supertrend'
+                          ? 'bg-[#222936] text-orange-400'
+                          : 'bg-white/[0.04] text-slate-400 hover:bg-white/[0.08] hover:text-slate-200'
+                      }`}
+                    >
+                      <Info className="w-3 h-3" />
+                      <span>Детали</span>
+                    </button>
+                  </div>
+                  <div className="text-xs font-mono text-slate-400 mt-1">
+                    ATR({supertrendConfig.periods}) ×{supertrendConfig.multiplier.toFixed(1)} ·{' '}
+                    {supertrendConfig.changeAtr ? 'RMA' : 'SMA'} · Flip (Reversal)
+                  </div>
+
+                  {activePairStats?.supertrend && (
+                    <div className="flex items-center justify-between mt-2.5 pt-2 border-t border-white/[0.05] text-xs font-mono tabular-nums">
+                      <span className="text-slate-400 font-sans">
+                        30м ({assetInfo.baseAsset}):{' '}
+                        <strong className="font-mono text-emerald-400">
+                          {activePairStats.supertrend.winRate.toFixed(1)}%
+                        </strong>{' '}
+                        <span className="text-slate-500">
+                          ({activePairStats.supertrend.winningTrades}W /{' '}
+                          {activePairStats.supertrend.losingTrades}L)
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedStatsStrategy('supertrend');
+                          setActiveTab('stats30m');
+                        }}
+                        className="text-[11px] font-sans font-medium text-orange-400 hover:text-orange-300 whitespace-nowrap shrink-0"
+                      >
+                        Статистика 30м →
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <div className="pt-0.5">
+                  <ToggleSwitch
+                    checked={supertrendConfig.enabled}
+                    onChange={(enabled) =>
+                      onUpdateSupertrendConfig({ ...supertrendConfig, enabled })
+                    }
+                    accent="orange"
+                    ariaLabel="Включить стратегию SuperTrend"
+                  />
+                </div>
+              </div>
+
+              {expandedStrategyInfo === 'supertrend' && (
+                <div className="px-3.5 pb-3.5 pt-2.5 border-t border-white/[0.06] bg-[#11151D] text-xs text-slate-300 space-y-2">
+                  <div className="font-semibold text-white">
+                    Принцип работы (ATR канал + Flip-переворот позиции):
+                  </div>
+                  <p className="leading-relaxed text-slate-400">
+                    Строит динамический канал от средней цены <code className="text-orange-300">hl2 ± {supertrendConfig.multiplier.toFixed(1)}×ATR({supertrendConfig.periods})</code>. Линия поддержки/сопротивления фиксируется ступенькой и переворачивает позицию при пробое ценой закрытия.
+                  </p>
+                  <div className="space-y-1.5 pt-1">
+                    <div className="flex items-start gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-emerald-500 text-slate-950 font-mono font-bold text-[10px] shrink-0 mt-0.5">
+                        ST BUY
+                      </span>
+                      <span className="text-slate-300">
+                        <strong className="text-white">Переворот в LONG:</strong> закрытие выше верхней границы <code className="text-emerald-300">dn1</code> закрывает шорт и открывает лонг.
+                      </span>
+                    </div>
+                    <div className="flex items-start gap-2">
+                      <span className="px-1.5 py-0.5 rounded bg-slate-200 text-slate-950 font-mono font-bold text-[10px] shrink-0 mt-0.5">
+                        ST SELL
+                      </span>
+                      <span className="text-slate-300">
+                        <strong className="text-white">Переворот в SHORT:</strong> закрытие ниже нижней границы <code className="text-slate-200">up1</code> закрывает лонг и открывает шорт.
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
           </div>
         )}
 
@@ -1021,11 +1150,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               <div className="text-[11px] font-medium text-slate-400 mb-1.5">
                 2. Стратегия
               </div>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg">
+              <div className="grid grid-cols-3 sm:grid-cols-5 gap-1 p-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg">
                 <button
                   type="button"
                   onClick={() => setSelectedStatsStrategy('rsi_bb')}
-                  className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  className={`py-1.5 px-1 rounded-md text-[10.5px] font-medium transition-colors whitespace-nowrap ${
                     selectedStatsStrategy === 'rsi_bb'
                       ? 'bg-[#222936] text-white font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1036,7 +1165,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedStatsStrategy('bj_bot')}
-                  className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  className={`py-1.5 px-1 rounded-md text-[10.5px] font-medium transition-colors whitespace-nowrap ${
                     selectedStatsStrategy === 'bj_bot'
                       ? 'bg-[#222936] text-white font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
@@ -1047,24 +1176,35 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                 <button
                   type="button"
                   onClick={() => setSelectedStatsStrategy('kea_alpha')}
-                  className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  className={`py-1.5 px-1 rounded-md text-[10.5px] font-medium transition-colors whitespace-nowrap ${
                     selectedStatsStrategy === 'kea_alpha'
                       ? 'bg-[#222936] text-fuchsia-300 font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  3. KEA-30m
+                  3. KEA
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedStatsStrategy('supertrend')}
+                  className={`py-1.5 px-1 rounded-md text-[10.5px] font-medium transition-colors whitespace-nowrap ${
+                    selectedStatsStrategy === 'supertrend'
+                      ? 'bg-[#222936] text-orange-300 font-semibold'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  4. SuperT
                 </button>
                 <button
                   type="button"
                   onClick={() => setSelectedStatsStrategy('both')}
-                  className={`py-1.5 px-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  className={`py-1.5 px-1 rounded-md text-[10.5px] font-medium transition-colors whitespace-nowrap ${
                     selectedStatsStrategy === 'both'
                       ? 'bg-[#222936] text-white font-semibold'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  Все 3
+                  Все 4
                 </button>
               </div>
             </div>
@@ -1231,7 +1371,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               </div>
             )}
 
-            {/* Сравнение всех 3 стратегий */}
+            {/* Сравнение всех 4 стратегий */}
             {selectedStatsStrategy === 'both' && activePairStats && (
               <div className="divide-y divide-white/[0.06] rounded-xl border border-white/[0.07] bg-[#0B0E14] overflow-hidden">
                 {activePeriodLabel && (
@@ -1244,6 +1384,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                   activePairStats.rsi_bb,
                   activePairStats.bj_bot,
                   ...(activePairStats.kea_alpha ? [activePairStats.kea_alpha] : []),
+                  ...(activePairStats.supertrend ? [activePairStats.supertrend] : []),
                 ].map((st) => (
                   <div
                     key={st.strategyId}
@@ -1317,13 +1458,14 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
 
             {statsSubView === 'all_coins' ? (
               <div className="rounded-xl border border-white/[0.07] bg-[#0B0E14] overflow-hidden">
-                <div className="grid grid-cols-4 gap-2 px-3 py-2 border-b border-white/[0.06] text-[10px] font-medium text-slate-400 uppercase tracking-wider">
+                <div className="grid grid-cols-5 gap-1.5 px-2.5 py-2 border-b border-white/[0.06] text-[9.5px] font-medium text-slate-400 uppercase tracking-wider">
                   <span>Актив</span>
-                  <span>RSI+BB</span>
-                  <span>Bj Bot</span>
-                  <span className="text-fuchsia-400">KEA-30m</span>
+                  <span>RSI</span>
+                  <span>Bj</span>
+                  <span className="text-fuchsia-400">KEA</span>
+                  <span className="text-orange-400">SuperT</span>
                 </div>
-                <div className="divide-y divide-white/[0.05] max-h-[280px] overflow-y-auto text-xs font-mono tabular-nums">
+                <div className="divide-y divide-white/[0.05] max-h-[280px] overflow-y-auto text-[11px] font-mono tabular-nums">
                   {CRYPTO_ASSETS.map((a) => {
                     const row = stats30mBySymbol[a.symbol];
                     if (!row) return null;
@@ -1332,6 +1474,9 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                     const k = row.kea_alpha
                       ? filterPairStatsByPeriod(row.kea_alpha, statsPeriod, nowMs, customRange)
                       : undefined;
+                    const s = row.supertrend
+                      ? filterPairStatsByPeriod(row.supertrend, statsPeriod, nowMs, customRange)
+                      : undefined;
                     const isSelected = a.symbol === symbol;
 
                     return (
@@ -1339,7 +1484,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                         key={a.symbol}
                         type="button"
                         onClick={() => onSelectSymbol(a.symbol)}
-                        className={`w-full py-2 px-3 grid grid-cols-4 gap-2 items-center transition-colors text-left ${
+                        className={`w-full py-2 px-2.5 grid grid-cols-5 gap-1.5 items-center transition-colors text-left ${
                           isSelected ? 'bg-[#171C26]' : 'hover:bg-white/[0.03]'
                         }`}
                       >
@@ -1358,7 +1503,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                             {r.totalTrades > 0 ? `${r.winRate.toFixed(0)}%` : '—'}
                           </div>
                           <div
-                            className={`text-[10px] ${
+                            className={`text-[9.5px] ${
                               r.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           >
@@ -1372,7 +1517,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                             {b.totalTrades > 0 ? `${b.winRate.toFixed(0)}%` : '—'}
                           </div>
                           <div
-                            className={`text-[10px] ${
+                            className={`text-[9.5px] ${
                               b.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                             }`}
                           >
@@ -1388,12 +1533,32 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                                 {k.totalTrades > 0 ? `${k.winRate.toFixed(0)}%` : '—'}
                               </div>
                               <div
-                                className={`text-[10px] ${
+                                className={`text-[9.5px] ${
                                   k.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
                                 }`}
                               >
                                 {k.totalTrades > 0
                                   ? `${k.totalPnlPercent >= 0 ? '+' : ''}${k.totalPnlPercent.toFixed(1)}%`
+                                  : '0 сд.'}
+                              </div>
+                            </>
+                          ) : (
+                            <span className="text-slate-500">—</span>
+                          )}
+                        </div>
+                        <div>
+                          {s ? (
+                            <>
+                              <div className="text-slate-200 font-medium">
+                                {s.totalTrades > 0 ? `${s.winRate.toFixed(0)}%` : '—'}
+                              </div>
+                              <div
+                                className={`text-[9.5px] ${
+                                  s.totalPnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                                }`}
+                              >
+                                {s.totalTrades > 0
+                                  ? `${s.totalPnlPercent >= 0 ? '+' : ''}${s.totalPnlPercent.toFixed(1)}%`
                                   : '0 сд.'}
                               </div>
                             </>
@@ -1419,11 +1584,12 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                         <div className="font-sans text-xs font-semibold text-white">
                           {m.monthLabel}
                         </div>
-                        <div className="grid grid-cols-3 gap-2 text-[11px]">
+                        <div className="grid grid-cols-2 gap-2 text-[11px]">
                           {[
                             { label: 'RSI+BB', st: m.rsi },
                             { label: 'Bj Bot', st: m.bj },
                             { label: 'KEA-30m', st: m.kea },
+                            { label: 'SuperTrend', st: m.st },
                           ].map((item) => (
                             <div
                               key={item.label}
@@ -1808,6 +1974,12 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                   } else if (sig.type === 'KEA EXIT') {
                     badgeLabel = 'KEA EXIT';
                     badgeStyle = 'bg-yellow-500/15 text-yellow-300';
+                  } else if (sig.type === 'ST LONG') {
+                    badgeLabel = 'ST BUY';
+                    badgeStyle = 'bg-emerald-500/15 text-emerald-400';
+                  } else if (sig.type === 'ST SHORT') {
+                    badgeLabel = 'ST SELL';
+                    badgeStyle = 'bg-slate-200/20 text-slate-100 border border-slate-200/35';
                   }
 
                   const scoreText =
@@ -1931,6 +2103,11 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
                           {sig.strategyName === 'KEA-30m' ? (
                             <>
                               {sig.keaMode === 'Z_REVERT' ? 'Возврат к VWAP' : 'Импульс'} ·{' '}
+                            </>
+                          ) : sig.strategyName === 'SuperTrend' ? (
+                            <>
+                              ATR({sig.supertrendPeriods ?? supertrendConfig.periods}) ×
+                              {(sig.supertrendMultiplier ?? supertrendConfig.multiplier).toFixed(1)} ·{' '}
                             </>
                           ) : sig.strategyName === 'RSI+BB' ? (
                             <>RSI {sig.rsiValue.toFixed(1)} · </>

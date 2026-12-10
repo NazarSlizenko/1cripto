@@ -23,7 +23,7 @@ type ChartMode = 'equity' | 'pf' | 'monthly';
 interface StatsAnalyticsChartProps {
   symbol: CryptoSymbol;
   onSelectSymbol: (sym: CryptoSymbol) => void;
-  selectedStrategy: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both';
+  selectedStrategy: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both';
   statsPeriod: StatsPeriodFilter;
   customRange: CustomStatsDateRange;
   nowMs: number;
@@ -31,16 +31,23 @@ interface StatsAnalyticsChartProps {
     rsi_bb: StrategyPairStats;
     bj_bot: StrategyPairStats;
     kea_alpha?: StrategyPairStats;
+    supertrend?: StrategyPairStats;
   };
   rawActivePairStats?: {
     rsi_bb: StrategyPairStats;
     bj_bot: StrategyPairStats;
     kea_alpha?: StrategyPairStats;
+    supertrend?: StrategyPairStats;
   };
   stats30mBySymbol: Partial<
     Record<
       CryptoSymbol,
-      { rsi_bb: StrategyPairStats; bj_bot: StrategyPairStats; kea_alpha?: StrategyPairStats }
+      {
+        rsi_bb: StrategyPairStats;
+        bj_bot: StrategyPairStats;
+        kea_alpha?: StrategyPairStats;
+        supertrend?: StrategyPairStats;
+      }
     >
   >;
 }
@@ -185,6 +192,8 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
       ? activePairStats?.bj_bot
       : selectedStrategy === 'kea_alpha'
       ? activePairStats?.kea_alpha
+      : selectedStrategy === 'supertrend'
+      ? activePairStats?.supertrend
       : activePairStats?.rsi_bb;
 
   const periodLabel = formatStatsPeriodLabel(
@@ -207,6 +216,7 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
     const rsi = buildEquityPoints(activePairStats?.rsi_bb);
     const bj = buildEquityPoints(activePairStats?.bj_bot);
     const kea = buildEquityPoints(activePairStats?.kea_alpha);
+    const st = buildEquityPoints(activePairStats?.supertrend);
     return {
       isBoth: true as const,
       series: [
@@ -231,6 +241,13 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
           ...kea,
           endPnl: activePairStats?.kea_alpha?.totalPnlPercent ?? 0,
         },
+        {
+          id: 'supertrend' as const,
+          label: 'SuperTrend',
+          color: '#fb923c',
+          ...st,
+          endPnl: activePairStats?.supertrend?.totalPnlPercent ?? 0,
+        },
       ],
     };
   }, [selectedStrategy, singleStats, activePairStats]);
@@ -247,7 +264,10 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
         const k = bundle.kea_alpha
           ? filterPairStatsByPeriod(bundle.kea_alpha, statsPeriod, nowMs, customRange)
           : undefined;
-        const combined = combinePfRowStats([r, b, k]);
+        const s = bundle.supertrend
+          ? filterPairStatsByPeriod(bundle.supertrend, statsPeriod, nowMs, customRange)
+          : undefined;
+        const combined = combinePfRowStats([r, b, k, s]);
         if (combined.totalTrades === 0) return null;
         return { asset, ...combined };
       }
@@ -257,6 +277,8 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
           ? bundle.bj_bot
           : selectedStrategy === 'kea_alpha'
           ? bundle.kea_alpha
+          : selectedStrategy === 'supertrend'
+          ? bundle.supertrend
           : bundle.rsi_bb;
       if (!rawTarget) return null;
       const st = filterPairStatsByPeriod(rawTarget, statsPeriod, nowMs, customRange);
@@ -290,6 +312,9 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
     const keaM = rawActivePairStats.kea_alpha
       ? groupPairStatsByMonth(rawActivePairStats.kea_alpha)
       : [];
+    const stM = rawActivePairStats.supertrend
+      ? groupPairStatsByMonth(rawActivePairStats.supertrend)
+      : [];
 
     if (selectedStrategy !== 'both') {
       const list =
@@ -297,6 +322,8 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
           ? bjM
           : selectedStrategy === 'kea_alpha'
           ? keaM
+          : selectedStrategy === 'supertrend'
+          ? stM
           : rsiM;
       return [...list]
         .sort((a, b) => a.monthKey.localeCompare(b.monthKey))
@@ -315,6 +342,7 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
           rsi: undefined as StrategyPairStats | undefined,
           bj: undefined as StrategyPairStats | undefined,
           kea: undefined as StrategyPairStats | undefined,
+          st: undefined as StrategyPairStats | undefined,
         }));
     }
 
@@ -323,6 +351,7 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
         ...rsiM.map((m) => m.monthKey),
         ...bjM.map((m) => m.monthKey),
         ...keaM.map((m) => m.monthKey),
+        ...stM.map((m) => m.monthKey),
       ])
     )
       .sort((a, b) => a.localeCompare(b))
@@ -332,18 +361,21 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
       const rRow = rsiM.find((m) => m.monthKey === key);
       const bRow = bjM.find((m) => m.monthKey === key);
       const kRow = keaM.find((m) => m.monthKey === key);
+      const sRow = stM.find((m) => m.monthKey === key);
       const [yStr, mStr] = key.split('-');
       const shortLabel = new Date(Number(yStr), Number(mStr) - 1, 1)
         .toLocaleDateString('ru-RU', { month: 'short', year: '2-digit' })
         .replace('.', '');
       return {
         monthKey: key,
-        monthLabel: rRow?.monthLabel || bRow?.monthLabel || kRow?.monthLabel || key,
+        monthLabel:
+          rRow?.monthLabel || bRow?.monthLabel || kRow?.monthLabel || sRow?.monthLabel || key,
         shortLabel,
         single: undefined as StrategyPairStats | undefined,
         rsi: rRow?.stats,
         bj: bRow?.stats,
         kea: kRow?.stats,
+        st: sRow?.stats,
       };
     });
   }, [rawActivePairStats, selectedStrategy]);
@@ -918,6 +950,7 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
       if (row.rsi) allVals.push(row.rsi.totalPnlPercent);
       if (row.bj) allVals.push(row.bj.totalPnlPercent);
       if (row.kea) allVals.push(row.kea.totalPnlPercent);
+      if (row.st) allVals.push(row.st.totalPnlPercent);
     }
 
     const minV = Math.min(0, ...allVals);
@@ -938,7 +971,7 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
 
     return (
       <div className="space-y-2.5">
-        <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums min-h-[20px]">
+        <div className="flex items-center justify-between gap-2 text-xs font-mono tabular-nums min-h-[20px] flex-wrap">
           {activeRow && selectedStrategy !== 'both' && activeRow.single ? (
             <>
               <span className="font-sans text-slate-300 truncate">{activeRow.monthLabel}</span>
@@ -960,7 +993,7 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
           ) : activeRow ? (
             <>
               <span className="font-sans text-slate-300 truncate">{activeRow.monthLabel}</span>
-              <span className="shrink-0 flex items-center gap-3 text-[11px]">
+              <span className="shrink-0 flex items-center gap-3 flex-wrap text-[11px]">
                 <span className="text-sky-400">
                   RSI+BB:{' '}
                   {activeRow.rsi
@@ -977,6 +1010,12 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
                   KEA:{' '}
                   {activeRow.kea
                     ? `${activeRow.kea.totalPnlPercent >= 0 ? '+' : ''}${activeRow.kea.totalPnlPercent.toFixed(1)}%`
+                    : '—'}
+                </span>
+                <span className="text-orange-400">
+                  SuperT:{' '}
+                  {activeRow.st
+                    ? `${activeRow.st.totalPnlPercent >= 0 ? '+' : ''}${activeRow.st.totalPnlPercent.toFixed(1)}%`
                     : '—'}
                 </span>
               </span>
@@ -1088,9 +1127,10 @@ export const StatsAnalyticsChart: React.FC<StatsAnalyticsChartProps> = ({
               { val: row.rsi?.totalPnlPercent, color: '#38bdf8' },
               { val: row.bj?.totalPnlPercent, color: '#34d399' },
               { val: row.kea?.totalPnlPercent, color: '#e879f9' },
+              { val: row.st?.totalPnlPercent, color: '#fb923c' },
             ];
-            const subW = Math.min(16, Math.max(6, (colW * 0.55) / 3));
-            const totalSubW = subW * 3 + 6;
+            const subW = Math.min(13, Math.max(5, (colW * 0.62) / 4));
+            const totalSubW = subW * 4 + 9;
 
             return (
               <g

@@ -537,6 +537,31 @@ export interface KeaBarPoint {
   signalMode?: KeaModeType;
 }
 
+export interface SuperTrendConfig {
+  enabled: boolean;
+  periods: number; // default 10
+  multiplier: number; // default 3.0
+  changeAtr: boolean; // true = RMA/Wilder ATR (atr()), false = SMA of TR
+  highlighting: boolean; // fill between ohlc4 and up/dn line
+  barColoring: boolean; // color candles according to active SuperTrend trend
+  use4hTrendFilter: boolean;
+}
+
+export type SuperTrendSignalType = 'ST LONG' | 'ST SHORT';
+
+export interface SuperTrendBarPoint {
+  up: number;
+  dn: number;
+  trend: 1 | -1;
+  ohlc4: number;
+  signal: SuperTrendSignalType | null;
+  stopPrice: number | null;
+  targetPrice: number | null;
+  activePosition?: 0 | 1 | -1;
+  activeEntryPrice?: number | null;
+  activeEntryTimestamp?: number | null;
+}
+
 export type StrategySignalType =
   | 'OVERSOLD_BUY'
   | 'OVERBOUGHT_SELL'
@@ -547,11 +572,13 @@ export type StrategySignalType =
   | 'BREAKEVEN'
   | 'KEA LONG'
   | 'KEA SHORT'
-  | 'KEA EXIT';
+  | 'KEA EXIT'
+  | 'ST LONG'
+  | 'ST SHORT';
 
 export interface StrategySignalEvent {
   id: string;
-  strategyName: 'RSI+BB' | 'Bj Bot' | 'KEA-30m';
+  strategyName: 'RSI+BB' | 'Bj Bot' | 'KEA-30m' | 'SuperTrend';
   symbol: CryptoSymbol;
   baseAsset: string;
   timestamp: number;
@@ -574,6 +601,8 @@ export interface StrategySignalEvent {
   erValue?: number;
   zScore?: number;
   gkVolRatio?: number;
+  supertrendPeriods?: number;
+  supertrendMultiplier?: number;
   timeframe: TimeframeId;
   telegramSent: boolean;
   telegramError?: string;
@@ -590,7 +619,7 @@ export interface TelegramConfig {
 export type ExchangeId = 'binance' | 'coinbase' | 'kraken' | 'coingecko';
 export type TimeframeId = '1m' | '5m' | '15m' | '30m' | '1h' | '4h' | '1d';
 
-export type StrategyId = 'rsi_bb' | 'bj_bot' | 'kea_alpha';
+export type StrategyId = 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend';
 
 export interface CompletedTradeRecord {
   id: string;
@@ -718,6 +747,7 @@ export interface DzengiOpenPosition {
   positionId: string;
   symbol: string;
   appSymbol?: CryptoSymbol;
+  strategyId?: StrategyId;
   side: 'LONG' | 'SHORT';
   quantity: number;
   openPrice: number;
@@ -729,6 +759,16 @@ export interface DzengiOpenPosition {
   takeProfit?: number | null;
   accountId?: string;
   openTimestamp?: number;
+}
+
+export interface DzengiStrategyPositionRecord {
+  positionId: string;
+  symbol: CryptoSymbol;
+  dzengiSymbol: string;
+  strategyId: StrategyId;
+  side: 'LONG' | 'SHORT';
+  marketMode: DzengiMarketMode;
+  openedAt: number;
 }
 
 export interface DzengiTradeExecutionLog {
@@ -755,6 +795,7 @@ export interface DzengiTradeExecutionLog {
   pnlPercent?: number;
   pnlUsd?: number;
   orderId?: string;
+  positionId?: string;
   status: 'EXECUTED' | 'SIMULATED' | 'SKIPPED' | 'ERROR';
   message: string;
 }

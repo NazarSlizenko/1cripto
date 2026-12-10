@@ -13,6 +13,7 @@ import {
   DzengiBalanceInfo,
   DzengiMarketMode,
   DzengiOpenPosition,
+  DzengiStrategyPositionRecord,
   DzengiTradeExecutionLog,
   DzengiTradeRule,
   resolveDzengiOrderSymbol,
@@ -453,6 +454,7 @@ export interface ExecuteDzengiTradeInput {
   maxConcurrentExposurePercent: number;
   maxSpreadPercent?: number;
   previewAccountUsd?: number;
+  activeStrategyPositions?: DzengiStrategyPositionRecord[];
 }
 
 export async function executeDzengiTradeOrder(
@@ -570,23 +572,60 @@ export async function executeDzengiTradeOrder(
       };
     }
 
-    // Проверка дублирующей позиции по тому же инструменту
-    if (resolved.effectiveMode === 'LEVERAGE') {
-      const existingSame = openPositions.find(
-        (p) => p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol
+    const stratLabel =
+      input.strategyId === 'bj_bot'
+        ? 'Bj Bot'
+        : input.strategyId === 'kea_alpha'
+        ? 'KEA-30m'
+        : input.strategyId === 'supertrend'
+        ? 'SuperTrend'
+        : 'RSI+BB';
+
+    // Максимум 1 открытая сделка по одной паре ВНУТРИ одной стратегии
+    // (для одного токена допускается несколько сделок разных стратегий одновременно)
+    if (input.dryRun) {
+      const existingSim = (input.activeStrategyPositions || []).find(
+        (r) => r.symbol === input.symbol && r.strategyId === input.strategyId
       );
-      if (existingSame) {
-        const stratLabel =
-          input.strategyId === 'bj_bot'
-            ? 'Bj Bot'
-            : input.strategyId === 'kea_alpha'
-            ? 'KEA-30m'
-            : 'RSI+BB';
+      if (existingSim) {
         return {
           ...baseLog,
           id: `dz-skip-${now}-${input.symbol}`,
           status: 'SKIPPED',
-          message: `Защита от дубля (${stratLabel} · ${input.side}): по ${resolved.dzengiSymbol} уже открыта позиция ${existingSame.side} (#${existingSame.positionId})`,
+          message: `Защита от дубля (${stratLabel} · ${input.side}): по ${resolved.dzengiSymbol} в стратегии ${stratLabel} уже открыта позиция ${existingSim.side}`,
+        };
+      }
+    } else if (resolved.effectiveMode === 'LEVERAGE') {
+      const trackedList = input.activeStrategyPositions;
+      const existingSame = openPositions.find((p) => {
+        const sameSym = p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol;
+        if (!sameSym) return false;
+        if (trackedList === undefined) return true;
+        return trackedList.some(
+          (r) => r.positionId === p.positionId && r.strategyId === input.strategyId
+        );
+      });
+      if (existingSame) {
+        return {
+          ...baseLog,
+          id: `dz-skip-${now}-${input.symbol}`,
+          status: 'SKIPPED',
+          message: `Защита от дубля (${stratLabel} · ${input.side}): по ${resolved.dzengiSymbol} в стратегии ${stratLabel} уже открыта позиция ${existingSame.side} (#${existingSame.positionId})`,
+        };
+      }
+    } else if (resolved.effectiveMode === 'SPOT' && input.side === 'BUY') {
+      const existingSpot = (input.activeStrategyPositions || []).find(
+        (r) =>
+          r.symbol === input.symbol &&
+          r.strategyId === input.strategyId &&
+          r.marketMode === 'SPOT'
+      );
+      if (existingSpot) {
+        return {
+          ...baseLog,
+          id: `dz-skip-${now}-${input.symbol}`,
+          status: 'SKIPPED',
+          message: `Защита от дубля (${stratLabel} · BUY): по ${resolved.dzengiSymbol} в стратегии ${stratLabel} уже открыта спот-позиция`,
         };
       }
     }
@@ -819,8 +858,32 @@ export async function executeDzengiTradeOrder(
       }
     }
 
+    const beforePositionIds = new Set(openPositions.map((p) => p.positionId).filter(Boolean));
     const orderRes = await dzengiSignedRequest<any>('POST', '/api/v2/order', orderParams);
     const orderId = String(orderRes?.orderId ?? orderRes?.id ?? orderRes?.positionId ?? '');
+    let createdPositionId = orderRes?.positionId ? String(orderRes.positionId) : undefined;
+
+    if (!createdPositionId && resolved.effectiveMode === 'LEVERAGE') {
+      const targetSide = input.side === 'SELL' ? 'SHORT' : 'LONG';
+      const afterPositions = await fetchDzengiOpenPositions().catch(() => []);
+      const newlyOpened =
+        afterPositions.find(
+          (p) =>
+            (p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol) &&
+            p.side === targetSide &&
+            p.positionId &&
+            !beforePositionIds.has(p.positionId)
+        ) ||
+        afterPositions.find(
+          (p) =>
+            (p.symbol === resolved.dzengiSymbol || p.appSymbol === input.symbol) &&
+            p.side === targetSide &&
+            p.positionId === orderId
+        );
+      if (newlyOpened?.positionId) {
+        createdPositionId = newlyOpened.positionId;
+      }
+    }
 
     return {
       ...baseLog,
@@ -833,6 +896,7 @@ export async function executeDzengiTradeOrder(
       stopLoss: roundedSl ?? null,
       takeProfit: roundedTp ?? null,
       orderId,
+      positionId: createdPositionId,
       status: 'EXECUTED',
       message: `Ордер исполнен: ${input.side} ${finalQty} ${resolved.dzengiSymbol} (${effectiveLeverage}x, маржа $${marginUsd.toFixed(2)})`,
     };
@@ -1023,6 +1087,8 @@ export async function closeMatchingDzengiPositions(params: {
   dryRun: boolean;
   marketMode: DzengiMarketMode;
   currentPrice?: number;
+  onlySide?: 'LONG' | 'SHORT';
+  allowedPositionIds?: string[];
   simulatedPosition?: {
     side: 'LONG' | 'SHORT';
     entryPrice: number;
@@ -1038,6 +1104,12 @@ export async function closeMatchingDzengiPositions(params: {
 
   if (params.dryRun) {
     const simPos = params.simulatedPosition;
+    if (!simPos) {
+      return [];
+    }
+    if (params.onlySide && simPos.side !== params.onlySide) {
+      return [];
+    }
     const exitPx = params.currentPrice || simPos?.entryPrice || 0;
     const entryPx = simPos?.entryPrice || exitPx;
     const outcome = computeDzengiTradeOutcome({
@@ -1081,9 +1153,15 @@ export async function closeMatchingDzengiPositions(params: {
 
   try {
     const positions = await fetchDzengiOpenPositions();
-    const matching = positions.filter(
-      (p) => p.symbol === resolved.dzengiSymbol || p.appSymbol === params.symbol
-    );
+    const matching = positions.filter((p) => {
+      const sameSym = p.symbol === resolved.dzengiSymbol || p.appSymbol === params.symbol;
+      const sameSide = !params.onlySide || p.side === params.onlySide;
+      if (!sameSym || !sameSide) return false;
+      if (params.allowedPositionIds !== undefined) {
+        return params.allowedPositionIds.includes(p.positionId);
+      }
+      return true;
+    });
     const logs: DzengiTradeExecutionLog[] = [];
     for (const pos of matching) {
       params.onClosedPositionId?.(pos.positionId);
@@ -1342,7 +1420,10 @@ export function sanitizeDzengiTradeConfig(
       const symExists = CRYPTO_ASSETS.some((a) => a.symbol === r.symbol);
       if (!symExists) continue;
       const strategyId: StrategyId =
-        r.strategyId === 'rsi_bb' || r.strategyId === 'bj_bot' || r.strategyId === 'kea_alpha'
+        r.strategyId === 'rsi_bb' ||
+        r.strategyId === 'bj_bot' ||
+        r.strategyId === 'kea_alpha' ||
+        r.strategyId === 'supertrend'
           ? r.strategyId
           : 'bj_bot';
       const requestedMode: DzengiMarketMode = r.marketMode === 'SPOT' ? 'SPOT' : 'LEVERAGE';

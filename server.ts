@@ -15,7 +15,9 @@ import {
   CryptoSymbol,
   DEFAULT_DZENGI_TRADE_CONFIG,
   DzengiAutoTradeConfig,
+  DzengiMarketMode,
   DzengiOpenPosition,
+  DzengiStrategyPositionRecord,
   DzengiTradeExecutionLog,
   ExchangeId,
   KeaConfig,
@@ -24,6 +26,7 @@ import {
   StrategyId,
   StrategyPairStats,
   StrategySignalEvent,
+  SuperTrendConfig,
   TelegramConfig,
   TimeframeId,
   Trend4hInfo,
@@ -46,6 +49,7 @@ import {
 import { computeIndicators } from './src/math/indicators.ts';
 import { computeBjBotSeries } from './src/math/bjBot.ts';
 import { computeKeaAlphaSeries, DEFAULT_KEA_CONFIG } from './src/math/keaAlpha.ts';
+import { computeSuperTrendSeries, DEFAULT_SUPERTREND_CONFIG } from './src/math/supertrend.ts';
 import {
   build4hTrendTimeline,
   computeLatest4hTrendInfo,
@@ -75,6 +79,7 @@ import {
   saveCompletedTrades30m,
   Symbol30mStatsBundle,
   updateLatestDzengiLogsInDb,
+  updateLatestDzengiStrategyPositionsInDb,
   updateLatestTelegramConfigInDb,
   upsertUserBotConfig,
 } from './src/db/repository.ts';
@@ -100,6 +105,7 @@ interface ServerBotState {
   strategyConfig: RsiBbStrategyConfig;
   bjConfig: BjBotConfig;
   keaConfig: KeaConfig;
+  supertrendConfig: SuperTrendConfig;
   dzengiTradeConfig: DzengiAutoTradeConfig;
   telegramConfig: TelegramConfig;
   sentSignalIds: string[];
@@ -146,6 +152,7 @@ const defaultState: ServerBotState = {
     minBbWidth: 1.5,
   },
   keaConfig: { ...DEFAULT_KEA_CONFIG },
+  supertrendConfig: { ...DEFAULT_SUPERTREND_CONFIG },
   dzengiTradeConfig: {
     ...DEFAULT_DZENGI_TRADE_CONFIG,
     rules: DEFAULT_DZENGI_TRADE_CONFIG.rules.map((r) => ({ ...r })),
@@ -184,6 +191,7 @@ const simulatedPositionsByKey = new Map<
     breakevenMoved?: boolean;
   }
 >();
+let strategyPositionsRegistry: DzengiStrategyPositionRecord[] = [];
 let hasSyncedInitialDzengiPositions = false;
 const persistedTradeIds = new Set<string>();
 const existingTradesByBucket = new Map<
@@ -343,6 +351,7 @@ async function hydrateStateFromDbOnce(): Promise<void> {
         strategyConfig: { ...botState.strategyConfig, ...latestCfg.strategyConfig },
         bjConfig: { ...botState.bjConfig, ...latestCfg.bjConfig },
         keaConfig: normalizeMigratedKeaConfig(latestCfg.keaConfig),
+        supertrendConfig: { ...DEFAULT_SUPERTREND_CONFIG, ...latestCfg.supertrendConfig },
         dzengiTradeConfig: sanitizeDzengiTradeConfig(
           latestCfg.dzengiTradeConfig,
           botState.dzengiTradeConfig
@@ -360,6 +369,12 @@ async function hydrateStateFromDbOnce(): Promise<void> {
       };
       if (Array.isArray(latestCfg.dzengiLogs) && dzengiExecutionLogs.length === 0) {
         dzengiExecutionLogs.push(...latestCfg.dzengiLogs.slice(0, 30));
+      }
+      if (
+        Array.isArray(latestCfg.dzengiStrategyPositions) &&
+        strategyPositionsRegistry.length === 0
+      ) {
+        strategyPositionsRegistry = [...latestCfg.dzengiStrategyPositions];
       }
     }
     for (const id of recentSent) {
@@ -392,6 +407,9 @@ function seedPersistedTradeIds(
     for (const t of bundle.rsi_bb.trades) addExistingTradeToIndex(t);
     for (const t of bundle.bj_bot.trades) addExistingTradeToIndex(t);
     for (const t of bundle.kea_alpha.trades) addExistingTradeToIndex(t);
+    if (bundle.supertrend) {
+      for (const t of bundle.supertrend.trades) addExistingTradeToIndex(t);
+    }
   }
 }
 
@@ -437,7 +455,7 @@ async function sync30mTradesToPostgres(): Promise<void> {
       await getCachedDbAll30mStats();
     }
 
-    const { exchange, strategyConfig, bjConfig, keaConfig } = botState;
+    const { exchange, strategyConfig, bjConfig, keaConfig, supertrendConfig } = botState;
     const closedTradesToPersist: CompletedTradeRecord[] = [];
 
     for (const asset of CRYPTO_ASSETS) {
@@ -461,7 +479,8 @@ async function sync30mTradesToPostgres(): Promise<void> {
           'rsi_bb',
           '30m',
           trend4h.timeline,
-          keaConfig
+          keaConfig,
+          supertrendConfig
         );
         const bjStats = evaluateStrategyStats(
           candles,
@@ -471,7 +490,8 @@ async function sync30mTradesToPostgres(): Promise<void> {
           'bj_bot',
           '30m',
           trend4h.timeline,
-          keaConfig
+          keaConfig,
+          supertrendConfig
         );
         const keaStats = evaluateStrategyStats(
           candles,
@@ -481,10 +501,27 @@ async function sync30mTradesToPostgres(): Promise<void> {
           'kea_alpha',
           '30m',
           trend4h.timeline,
-          keaConfig
+          keaConfig,
+          supertrendConfig
+        );
+        const stStats = evaluateStrategyStats(
+          candles,
+          strategyConfig,
+          bjConfig,
+          asset.symbol,
+          'supertrend',
+          '30m',
+          trend4h.timeline,
+          keaConfig,
+          supertrendConfig
         );
 
-        for (const t of [...rsiStats.trades, ...bjStats.trades, ...keaStats.trades]) {
+        for (const t of [
+          ...rsiStats.trades,
+          ...bjStats.trades,
+          ...keaStats.trades,
+          ...stStats.trades,
+        ]) {
           if (persistedTradeIds.has(t.id)) continue;
           if (t.exitTimestamp >= latestOpenCandleTs && t.exitReason === 'SIGNAL') continue;
 
@@ -568,7 +605,8 @@ async function computeReconciledPairStats30m(
     'rsi_bb',
     '30m',
     trend4h.timeline,
-    botState.keaConfig
+    botState.keaConfig,
+    botState.supertrendConfig
   );
   const liveBj = evaluateStrategyStats(
     candles,
@@ -578,7 +616,8 @@ async function computeReconciledPairStats30m(
     'bj_bot',
     '30m',
     trend4h.timeline,
-    botState.keaConfig
+    botState.keaConfig,
+    botState.supertrendConfig
   );
   const liveKea = evaluateStrategyStats(
     candles,
@@ -588,13 +627,26 @@ async function computeReconciledPairStats30m(
     'kea_alpha',
     '30m',
     trend4h.timeline,
-    botState.keaConfig
+    botState.keaConfig,
+    botState.supertrendConfig
+  );
+  const liveSt = evaluateStrategyStats(
+    candles,
+    botState.strategyConfig,
+    botState.bjConfig,
+    symbol,
+    'supertrend',
+    '30m',
+    trend4h.timeline,
+    botState.keaConfig,
+    botState.supertrendConfig
   );
 
   return {
     rsi_bb: mergeDbAndLive30mStats(dbEntry?.rsi_bb, liveRsi, liveWindowStartTs),
     bj_bot: mergeDbAndLive30mStats(dbEntry?.bj_bot, liveBj, liveWindowStartTs),
     kea_alpha: mergeDbAndLive30mStats(dbEntry?.kea_alpha, liveKea, liveWindowStartTs),
+    supertrend: mergeDbAndLive30mStats(dbEntry?.supertrend, liveSt, liveWindowStartTs),
   };
 }
 
@@ -649,9 +701,153 @@ function markClosedPositionId(positionId: string): void {
   }
 }
 
+function persistStrategyPositionsRegistry(): void {
+  if (canUseDb()) {
+    updateLatestDzengiStrategyPositionsInDb(strategyPositionsRegistry.slice(0, 100)).catch((err) =>
+      handleDbError('updateLatestDzengiStrategyPositionsInDb', err)
+    );
+  }
+}
+
+function getActiveStrategyPositionsForOrder(dryRun: boolean): DzengiStrategyPositionRecord[] {
+  if (!dryRun) {
+    return strategyPositionsRegistry;
+  }
+  const simRecords: DzengiStrategyPositionRecord[] = [];
+  for (const [key, sim] of simulatedPositionsByKey.entries()) {
+    const [sym, strat] = key.split(':');
+    if (!sym || !strat) continue;
+    simRecords.push({
+      positionId: `sim:${key}`,
+      symbol: sym as CryptoSymbol,
+      dzengiSymbol: sim.dzengiSymbol || sym,
+      strategyId: strat as StrategyId,
+      side: sim.side,
+      marketMode: 'LEVERAGE',
+      openedAt: Date.now(),
+    });
+  }
+  return simRecords;
+}
+
+function registerOpenedPositionFromLog(
+  log: DzengiTradeExecutionLog,
+  strategyId: StrategyId,
+  symbol: CryptoSymbol
+): void {
+  if (log.status !== 'EXECUTED') return;
+  let changed = false;
+
+  if (log.marketMode === 'LEVERAGE' && log.positionId) {
+    strategyPositionsRegistry = strategyPositionsRegistry.filter(
+      (r) => r.positionId !== log.positionId
+    );
+    strategyPositionsRegistry.unshift({
+      positionId: log.positionId,
+      symbol,
+      dzengiSymbol: log.dzengiSymbol,
+      strategyId,
+      side: log.side === 'SELL' ? 'SHORT' : 'LONG',
+      marketMode: 'LEVERAGE',
+      openedAt: log.timestamp,
+    });
+    if (strategyPositionsRegistry.length > 100) {
+      strategyPositionsRegistry.length = 100;
+    }
+    changed = true;
+  } else if (log.marketMode === 'SPOT') {
+    const spotId = `spot:${symbol}:${strategyId}`;
+    if (log.side === 'BUY') {
+      strategyPositionsRegistry = strategyPositionsRegistry.filter((r) => r.positionId !== spotId);
+      strategyPositionsRegistry.unshift({
+        positionId: spotId,
+        symbol,
+        dzengiSymbol: log.dzengiSymbol,
+        strategyId,
+        side: 'LONG',
+        marketMode: 'SPOT',
+        openedAt: log.timestamp,
+      });
+      changed = true;
+    } else if (log.side === 'SELL') {
+      const prevLen = strategyPositionsRegistry.length;
+      strategyPositionsRegistry = strategyPositionsRegistry.filter((r) => r.positionId !== spotId);
+      if (strategyPositionsRegistry.length !== prevLen) changed = true;
+    }
+  }
+
+  if (changed) {
+    persistStrategyPositionsRegistry();
+  }
+}
+
+function unregisterClosedPositionId(positionId: string): void {
+  if (!positionId) return;
+  const prevLen = strategyPositionsRegistry.length;
+  strategyPositionsRegistry = strategyPositionsRegistry.filter((r) => r.positionId !== positionId);
+  if (strategyPositionsRegistry.length !== prevLen) {
+    persistStrategyPositionsRegistry();
+  }
+}
+
+function reconcileStrategyPositionsWithLive(livePositions: DzengiOpenPosition[]): void {
+  const liveIds = new Set(livePositions.map((p) => p.positionId).filter(Boolean));
+  let changed = false;
+
+  // Удаляем закрытые leverage-позиции из реестра
+  const pruned = strategyPositionsRegistry.filter(
+    (r) => r.marketMode === 'SPOT' || liveIds.has(r.positionId)
+  );
+  if (pruned.length !== strategyPositionsRegistry.length) {
+    strategyPositionsRegistry = pruned;
+    changed = true;
+  }
+
+  // Восстанавливаем strategyId для живых позиций по логам, если реестр ещё пуст/неполный
+  const mappedIds = new Set(strategyPositionsRegistry.map((r) => r.positionId));
+  for (const pos of livePositions) {
+    if (!pos.positionId) continue;
+    const existing = strategyPositionsRegistry.find((r) => r.positionId === pos.positionId);
+    if (existing) {
+      pos.strategyId = existing.strategyId;
+      continue;
+    }
+    const matchingOpenLog = dzengiExecutionLogs.find(
+      (l) =>
+        l.action === 'OPEN' &&
+        l.status === 'EXECUTED' &&
+        (l.positionId === pos.positionId ||
+          ((l.dzengiSymbol === pos.symbol || l.symbol === pos.appSymbol) &&
+            (l.side === 'SELL' ? 'SHORT' : 'LONG') === pos.side &&
+            (!l.positionId || !mappedIds.has(l.positionId))))
+    );
+    if (matchingOpenLog) {
+      const appSym = pos.appSymbol || matchingOpenLog.symbol;
+      strategyPositionsRegistry.unshift({
+        positionId: pos.positionId,
+        symbol: appSym,
+        dzengiSymbol: pos.symbol,
+        strategyId: matchingOpenLog.strategyId,
+        side: pos.side,
+        marketMode: 'LEVERAGE',
+        openedAt: matchingOpenLog.timestamp || pos.openTimestamp || Date.now(),
+      });
+      mappedIds.add(pos.positionId);
+      pos.strategyId = matchingOpenLog.strategyId;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    persistStrategyPositionsRegistry();
+  }
+}
+
 async function syncKnownDzengiPositions(
   currentPositions: DzengiOpenPosition[]
 ): Promise<void> {
+  reconcileStrategyPositionsWithLive(currentPositions);
+
   if (!hasSyncedInitialDzengiPositions) {
     for (const p of currentPositions) {
       if (p.positionId) knownDzengiPositions.set(p.positionId, p);
@@ -675,7 +871,9 @@ async function syncKnownDzengiPositions(
   if (disappeared.length > 0) {
     const history = await fetchDzengiClosedHistory(25).catch(() => []);
     for (const prevPos of disappeared) {
+      const tracked = strategyPositionsRegistry.find((r) => r.positionId === prevPos.positionId);
       markClosedPositionId(prevPos.positionId);
+      unregisterClosedPositionId(prevPos.positionId);
       const histItem = history.find((h) => h.positionId === prevPos.positionId);
       let closePrice = histItem?.closePrice;
       if (!closePrice || closePrice <= 0) {
@@ -688,6 +886,7 @@ async function syncKnownDzengiPositions(
         position: prevPos,
         closePrice,
         realizedProfit: histItem?.profit,
+        strategyId: tracked?.strategyId || prevPos.strategyId || 'bj_bot',
         signalType: 'SL / TP / Биржа',
         status: 'EXECUTED',
       });
@@ -705,14 +904,16 @@ function getEntrySideFromSignal(signalType: string): 'BUY' | 'SELL' | null {
   if (
     signalType === 'OVERSOLD_BUY' ||
     signalType === 'LONG' ||
-    signalType === 'KEA LONG'
+    signalType === 'KEA LONG' ||
+    signalType === 'ST LONG'
   ) {
     return 'BUY';
   }
   if (
     signalType === 'OVERBOUGHT_SELL' ||
     signalType === 'SHORT' ||
-    signalType === 'KEA SHORT'
+    signalType === 'KEA SHORT' ||
+    signalType === 'ST SHORT'
   ) {
     return 'SELL';
   }
@@ -747,6 +948,37 @@ async function handleAutoTradeForClosedSignal(
       executedTradeSignalIds.add(tradeKey);
 
       const entryPx = livePrice || signalEvent.price;
+      const ownedPositionIds = strategyPositionsRegistry
+        .filter((r) => r.symbol === rule.symbol && r.strategyId === strategyId)
+        .map((r) => r.positionId);
+
+      // Для разворотной стратегии SuperTrend переворачиваем только позицию этой стратегии перед новым входом
+      if (strategyId === 'supertrend' && rule.closeOnExitSignal) {
+        const oppositeSide: 'LONG' | 'SHORT' = entrySide === 'BUY' ? 'SHORT' : 'LONG';
+        const simPos = simulatedPositionsByKey.get(simKey);
+        const flipCloseLogs = await closeMatchingDzengiPositions({
+          symbol: rule.symbol,
+          strategyId,
+          signalType: signalEvent.type,
+          dryRun: cfg.dryRun,
+          marketMode: rule.marketMode,
+          currentPrice: entryPx,
+          onlySide: oppositeSide,
+          allowedPositionIds: ownedPositionIds,
+          simulatedPosition: simPos,
+          onClosedPositionId: (pid) => {
+            markClosedPositionId(pid);
+            unregisterClosedPositionId(pid);
+          },
+        });
+        if (cfg.dryRun && simPos?.side === oppositeSide) {
+          simulatedPositionsByKey.delete(simKey);
+        }
+        for (const cl of flipCloseLogs) {
+          appendDzengiLog(cl);
+        }
+      }
+
       const log = await executeDzengiTradeOrder({
         symbol: rule.symbol,
         strategyId,
@@ -762,8 +994,13 @@ async function handleAutoTradeForClosedSignal(
         dryRun: cfg.dryRun,
         maxConcurrentExposurePercent: cfg.maxConcurrentExposurePercent,
         maxSpreadPercent: cfg.maxSpreadPercent,
+        activeStrategyPositions: getActiveStrategyPositionsForOrder(cfg.dryRun),
       });
       appendDzengiLog(log);
+
+      if (!cfg.dryRun && log.status === 'EXECUTED') {
+        registerOpenedPositionFromLog(log, strategyId, rule.symbol);
+      }
 
       if (cfg.dryRun && log.status === 'SIMULATED' && (log.price > 0 || entryPx > 0)) {
         simulatedPositionsByKey.set(simKey, {
@@ -795,6 +1032,9 @@ async function handleAutoTradeForClosedSignal(
       if (executedTradeSignalIds.has(closeKey)) continue;
       executedTradeSignalIds.add(closeKey);
 
+      const ownedPositionIds = strategyPositionsRegistry
+        .filter((r) => r.symbol === rule.symbol && r.strategyId === strategyId)
+        .map((r) => r.positionId);
       const simPos = simulatedPositionsByKey.get(simKey);
       const closeLogs = await closeMatchingDzengiPositions({
         symbol: rule.symbol,
@@ -803,8 +1043,12 @@ async function handleAutoTradeForClosedSignal(
         dryRun: cfg.dryRun,
         marketMode: rule.marketMode,
         currentPrice: livePrice || signalEvent.price,
+        allowedPositionIds: ownedPositionIds,
         simulatedPosition: simPos,
-        onClosedPositionId: markClosedPositionId,
+        onClosedPositionId: (pid) => {
+          markClosedPositionId(pid);
+          unregisterClosedPositionId(pid);
+        },
       });
       if (cfg.dryRun) {
         simulatedPositionsByKey.delete(simKey);
@@ -842,8 +1086,16 @@ async function runServerMarketScan(): Promise<void> {
       await sync30mTradesToPostgres();
     }
 
-    const { exchange, timeframe, strategyConfig, bjConfig, keaConfig, telegramConfig, dzengiTradeConfig } =
-      botState;
+    const {
+      exchange,
+      timeframe,
+      strategyConfig,
+      bjConfig,
+      keaConfig,
+      supertrendConfig,
+      telegramConfig,
+      dzengiTradeConfig,
+    } = botState;
     botState.lastScanAt = Date.now();
 
     const canSendTg =
@@ -924,10 +1176,14 @@ async function runServerMarketScan(): Promise<void> {
         if (dzengiTradeConfig.autoBreakeven ?? true) {
           for (const pos of liveDzengiPositions) {
             if (hasPositionReachedBreakeven50Pct(pos)) {
+              const trackedStrat =
+                pos.strategyId ||
+                strategyPositionsRegistry.find((r) => r.positionId === pos.positionId)?.strategyId ||
+                'bj_bot';
               await tryMoveLivePositionToBreakeven(
                 pos,
                 pos.currentPrice,
-                'bj_bot',
+                trackedStrat,
                 'BREAKEVEN +50%'
               );
             }
@@ -1074,11 +1330,13 @@ async function runServerMarketScan(): Promise<void> {
                 );
                 if (bjRuleForAsset) {
                   if (!dzengiTradeConfig.dryRun) {
-                    const matchingPos = liveDzengiPositions.filter(
-                      (p) =>
+                    const matchingPos = liveDzengiPositions.filter((p) => {
+                      const sameSym =
                         p.appSymbol === asset.symbol ||
-                        p.symbol === resolveDzengiOrderSymbol(asset.symbol, bjRuleForAsset.marketMode)?.dzengiSymbol
-                    );
+                        p.symbol === resolveDzengiOrderSymbol(asset.symbol, bjRuleForAsset.marketMode)?.dzengiSymbol;
+                      if (!sameSym) return false;
+                      return !p.strategyId || p.strategyId === 'bj_bot';
+                    });
                     for (const pos of matchingPos) {
                       await tryMoveLivePositionToBreakeven(
                         pos,
@@ -1218,6 +1476,55 @@ async function runServerMarketScan(): Promise<void> {
             }
           }
         }
+
+        // 4. Проверка стратегии №4: SuperTrend (сигналы по закрытой свече)
+        if (supertrendConfig.enabled) {
+          const stData = computeSuperTrendSeries(
+            cList,
+            indList,
+            supertrendConfig,
+            timeframe,
+            asset.symbol,
+            {
+              trend4hTimeline: trend4h.timeline,
+              latestTrend4h: trend4h.latest,
+            }
+          );
+          const latestStSig = stData.signals.find(
+            (s) => s.candleTimestamp === lastClosedC.timestamp
+          );
+          if (latestStSig) {
+            if (canAutoTrade) {
+              await handleAutoTradeForClosedSignal(latestStSig, 'supertrend', lastC.close);
+            }
+            if (
+              canSendTg &&
+              (latestStSig.confluenceScore ?? 1) >= minScore &&
+              !sentSet.has(latestStSig.id)
+            ) {
+              rememberSignalId(latestStSig.id);
+              const signalEvent: StrategySignalEvent = {
+                ...latestStSig,
+                telegramSent: true,
+              };
+
+              const msg = formatSignalTelegramMessage(
+                signalEvent,
+                exchange,
+                strategyConfig,
+                bjConfig
+              );
+              const res = await sendTelegramAlert(telegramConfig, msg);
+              if (!res.ok) {
+                forgetSignalId(latestStSig.id);
+              } else if (canUseDb()) {
+                await markSignalSentInDb(signalEvent).catch((err) =>
+                  handleDbError('markSignalSentInDb', err)
+                );
+              }
+            }
+          }
+        }
         // Универсальный контроль безубытка +50% пути к TP для всех открытых/симулированных позиций по активу (включая KEA-30m и RSI+BB)
         if (canAutoTrade && (dzengiTradeConfig.autoBreakeven ?? true)) {
           if (!dzengiTradeConfig.dryRun) {
@@ -1229,10 +1536,15 @@ async function runServerMarketScan(): Promise<void> {
                 const matchingRule = dzengiTradeConfig.rules.find(
                   (r) => r.enabled && r.symbol === asset.symbol
                 );
+                const trackedStrat =
+                  pos.strategyId ||
+                  strategyPositionsRegistry.find((r) => r.positionId === pos.positionId)?.strategyId ||
+                  matchingRule?.strategyId ||
+                  'bj_bot';
                 await tryMoveLivePositionToBreakeven(
                   pos,
                   lastC.close,
-                  matchingRule?.strategyId || 'bj_bot',
+                  trackedStrat,
                   'BREAKEVEN +50%'
                 );
               }
@@ -1348,6 +1660,10 @@ async function startServer() {
               strategyConfig: { ...botState.strategyConfig, ...userCfg.strategyConfig },
               bjConfig: { ...botState.bjConfig, ...userCfg.bjConfig },
               keaConfig: migratedKea,
+              supertrendConfig: {
+                ...DEFAULT_SUPERTREND_CONFIG,
+                ...userCfg.supertrendConfig,
+              },
               dzengiTradeConfig: userCfg.dzengiTradeConfig
                 ? sanitizeDzengiTradeConfig(userCfg.dzengiTradeConfig, botState.dzengiTradeConfig)
                 : botState.dzengiTradeConfig,
@@ -1361,6 +1677,7 @@ async function startServer() {
                 strategyConfig: botState.strategyConfig,
                 bjConfig: botState.bjConfig,
                 keaConfig: botState.keaConfig,
+                supertrendConfig: botState.supertrendConfig,
                 dzengiTradeConfig: botState.dzengiTradeConfig,
                 telegramConfig: botState.telegramConfig,
               })
@@ -1379,6 +1696,7 @@ async function startServer() {
         strategyConfig: botState.strategyConfig,
         bjConfig: botState.bjConfig,
         keaConfig: botState.keaConfig,
+        supertrendConfig: botState.supertrendConfig,
         telegramConfig: botState.telegramConfig,
         sentSignalIds: botState.sentSignalIds.slice(-150),
         lastScanAt: botState.lastScanAt,
@@ -1418,6 +1736,13 @@ async function startServer() {
         };
         statsConfigChanged = true;
       }
+      if (body.supertrendConfig) {
+        botState.supertrendConfig = {
+          ...botState.supertrendConfig,
+          ...body.supertrendConfig,
+        };
+        statsConfigChanged = true;
+      }
       if (body.telegramConfig) {
         botState.telegramConfig = {
           ...botState.telegramConfig,
@@ -1440,6 +1765,7 @@ async function startServer() {
         strategyConfig: botState.strategyConfig,
         bjConfig: botState.bjConfig,
         keaConfig: botState.keaConfig,
+        supertrendConfig: botState.supertrendConfig,
         dzengiTradeConfig: botState.dzengiTradeConfig,
         telegramConfig: botState.telegramConfig,
       };
@@ -1451,6 +1777,7 @@ async function startServer() {
           await upsertUserBotConfig(uid, {
             ...payloadToSave,
             dzengiLogs: dzengiExecutionLogs.slice(0, 30),
+            dzengiStrategyPositions: strategyPositionsRegistry.slice(0, 100),
           }).catch((err) => handleDbError('upsertUserBotConfig', err));
         }
       }
@@ -1573,6 +1900,7 @@ async function startServer() {
         strategyConfig: botState.strategyConfig,
         bjConfig: botState.bjConfig,
         keaConfig: botState.keaConfig,
+        supertrendConfig: botState.supertrendConfig,
         dzengiTradeConfig: botState.dzengiTradeConfig,
         telegramConfig: botState.telegramConfig,
       };
@@ -1583,6 +1911,7 @@ async function startServer() {
           await upsertUserBotConfig(uid, {
             ...payloadToSave,
             dzengiLogs: dzengiExecutionLogs.slice(0, 30),
+            dzengiStrategyPositions: strategyPositionsRegistry.slice(0, 100),
           }).catch((err) => handleDbError('upsertUserBotConfig', err));
         }
       }
@@ -1608,7 +1937,10 @@ async function startServer() {
       }
       const marketMode = body.marketMode === 'SPOT' ? 'SPOT' : 'LEVERAGE';
       const strategyId: StrategyId =
-        body.strategyId === 'rsi_bb' || body.strategyId === 'bj_bot' || body.strategyId === 'kea_alpha'
+        body.strategyId === 'rsi_bb' ||
+        body.strategyId === 'bj_bot' ||
+        body.strategyId === 'kea_alpha' ||
+        body.strategyId === 'supertrend'
           ? body.strategyId
           : 'bj_bot';
       const leverage = Math.max(1, Math.min(50, Math.round(Number(body.leverage) || 10)));
@@ -1632,6 +1964,13 @@ async function startServer() {
           ? body.targetPrice
           : undefined;
 
+      await hydrateStateFromDbOnce();
+      if (!dryRun && marketMode === 'LEVERAGE' && isDzengiTradingConfigured().configured) {
+        await fetchDzengiOpenPositions()
+          .then((pos) => syncKnownDzengiPositions(pos))
+          .catch(() => {});
+      }
+
       const log = await executeDzengiTradeOrder({
         symbol,
         strategyId,
@@ -1648,8 +1987,26 @@ async function startServer() {
         maxConcurrentExposurePercent:
           botState.dzengiTradeConfig.maxConcurrentExposurePercent || 100,
         maxSpreadPercent: botState.dzengiTradeConfig.maxSpreadPercent,
+        activeStrategyPositions: getActiveStrategyPositionsForOrder(dryRun),
       });
       appendDzengiLog(log);
+
+      if (!dryRun && log.status === 'EXECUTED') {
+        registerOpenedPositionFromLog(log, strategyId, symbol);
+      } else if (dryRun && log.status === 'SIMULATED' && (log.price > 0 || price > 0)) {
+        simulatedPositionsByKey.set(`${symbol}:${strategyId}`, {
+          side: side === 'SELL' ? 'SHORT' : 'LONG',
+          entryPrice: log.price > 0 ? log.price : price,
+          leverage: log.leverage,
+          marginUsd: log.marginUsd,
+          quantity: log.quantity,
+          dzengiSymbol: log.dzengiSymbol,
+          stopLoss: log.stopLoss ?? null,
+          takeProfit: log.takeProfit ?? null,
+          breakevenMoved: false,
+        });
+      }
+
       res.json({ ok: log.status === 'EXECUTED' || log.status === 'SIMULATED', log });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Ошибка выполнения ордера Dzengi' });
@@ -1672,11 +2029,13 @@ async function startServer() {
         pos = list.find((p) => p.positionId === positionId);
       }
 
+      const trackedPos = strategyPositionsRegistry.find((r) => r.positionId === positionId);
       markClosedPositionId(positionId);
       const closed = await closeDzengiPositionById(positionId);
       if (!closed.ok) {
         return res.status(400).json({ ok: false, error: closed.error });
       }
+      unregisterClosedPositionId(positionId);
 
       let closeLog: DzengiTradeExecutionLog | undefined;
       if (pos) {
@@ -1698,6 +2057,7 @@ async function startServer() {
           position: pos,
           closePrice: closePrice || pos.openPrice,
           realizedProfit,
+          strategyId: trackedPos?.strategyId || pos.strategyId || 'bj_bot',
           signalType: 'MANUAL CLOSE',
           status: 'EXECUTED',
         });
@@ -1727,6 +2087,8 @@ async function startServer() {
                 ? 'Bj Bot'
                 : strategyName === 'KEA-30m'
                 ? 'KEA-30m'
+                : strategyName === 'SuperTrend'
+                ? 'SuperTrend'
                 : 'RSI+BB',
             type: signalType || 'OVERSOLD_BUY',
             price: Number(price) || 0,
@@ -1826,7 +2188,8 @@ async function startServer() {
                         'rsi_bb',
                         '30m',
                         undefined,
-                        botState.keaConfig
+                        botState.keaConfig,
+                        botState.supertrendConfig
                       ),
                     bj:
                       entry?.bj_bot ||
@@ -1838,7 +2201,8 @@ async function startServer() {
                         'bj_bot',
                         '30m',
                         undefined,
-                        botState.keaConfig
+                        botState.keaConfig,
+                        botState.supertrendConfig
                       ),
                     kea:
                       entry?.kea_alpha ||
@@ -1850,7 +2214,21 @@ async function startServer() {
                         'kea_alpha',
                         '30m',
                         undefined,
-                        botState.keaConfig
+                        botState.keaConfig,
+                        botState.supertrendConfig
+                      ),
+                    st:
+                      entry?.supertrend ||
+                      evaluateStrategyStats(
+                        [],
+                        botState.strategyConfig,
+                        botState.bjConfig,
+                        a.symbol,
+                        'supertrend',
+                        '30m',
+                        undefined,
+                        botState.keaConfig,
+                        botState.supertrendConfig
                       ),
                   };
                 });
@@ -1897,7 +2275,8 @@ async function startServer() {
                 return botState.telegramConfig;
               },
             },
-            botState.keaConfig
+            botState.keaConfig,
+            botState.supertrendConfig
           );
         }
       }

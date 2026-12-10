@@ -16,11 +16,13 @@ import {
   RsiBbStrategyConfig,
   StrategyPairStats,
   StrategySignalEvent,
+  SuperTrendConfig,
   TelegramConfig,
   TimeframeId,
   Trend4hInfo,
 } from '../types/crypto';
 import { DEFAULT_KEA_CONFIG } from '../math/keaAlpha';
+import { DEFAULT_SUPERTREND_CONFIG } from '../math/supertrend';
 import { fetchHistoricalCandles } from './exchangeService';
 import { computeIndicators } from '../math/indicators';
 import {
@@ -402,6 +404,31 @@ export function formatSignalTelegramMessage(
       .join('\n');
   }
 
+  if (signal.strategyName === 'SuperTrend') {
+    const isShort = signal.type === 'ST SHORT';
+    const header = isShort ? `🔴 <b>SHORT · ${pairLabel}</b>` : `🟢 <b>LONG · ${pairLabel}</b>`;
+    const stMeta =
+      signal.supertrendPeriods && signal.supertrendMultiplier
+        ? `ATR(${signal.supertrendPeriods}) ×${signal.supertrendMultiplier.toFixed(1)}`
+        : 'ATR SuperTrend';
+
+    return [
+      header,
+      `<i>SuperTrend (${stMeta}) · ${signal.timeframe} · ${scoreBadge}</i>`,
+      '',
+      `💵 Вход: <code>$${formatCryptoPrice(signal.price, signal.symbol)}</code>`,
+      signal.targetPrice
+        ? `🎯 TP:   <code>$${formatCryptoPrice(signal.targetPrice, signal.symbol)}</code>${formatLevelPct(signal.targetPrice)}`
+        : '',
+      signal.stopPrice
+        ? `🛑 SL:   <code>$${formatCryptoPrice(signal.stopPrice, signal.symbol)}</code>${formatLevelPct(signal.stopPrice)}`
+        : '',
+      formatRR(),
+    ]
+      .filter(Boolean)
+      .join('\n');
+  }
+
   const isLong = signal.type === 'OVERSOLD_BUY';
   const header = isLong ? `🟢 <b>LONG · ${pairLabel}</b>` : `🔴 <b>SHORT · ${pairLabel}</b>`;
 
@@ -472,11 +499,14 @@ export function buildStatsStrategyInlineKeyboard(symbol: CryptoSymbol) {
       [
         { text: 'RSI+BB', callback_data: `stat_show:${symbol}:rsi_bb` },
         { text: 'Bj Bot', callback_data: `stat_show:${symbol}:bj_bot` },
+      ],
+      [
         { text: 'KEA-30m', callback_data: `stat_show:${symbol}:kea_alpha` },
+        { text: 'SuperTrend', callback_data: `stat_show:${symbol}:supertrend` },
       ],
       [
         {
-          text: '⚖️ Сравнить все 3',
+          text: '⚖️ Сравнить все 4',
           callback_data: `stat_show:${symbol}:both`,
         },
       ],
@@ -492,38 +522,49 @@ export function buildStatsStrategyInlineKeyboard(symbol: CryptoSymbol) {
 
 export function buildStatsResultInlineKeyboard(
   symbol: CryptoSymbol,
-  activeMode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both'
+  activeMode: 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'supertrend' | 'both'
 ) {
-  const switchRow: { text: string; callback_data: string }[] = [];
+  const switchBtns: { text: string; callback_data: string }[] = [];
 
   if (activeMode !== 'rsi_bb') {
-    switchRow.push({
+    switchBtns.push({
       text: 'RSI+BB',
       callback_data: `stat_show:${symbol}:rsi_bb`,
     });
   }
   if (activeMode !== 'bj_bot') {
-    switchRow.push({
+    switchBtns.push({
       text: 'Bj Bot',
       callback_data: `stat_show:${symbol}:bj_bot`,
     });
   }
   if (activeMode !== 'kea_alpha') {
-    switchRow.push({
+    switchBtns.push({
       text: 'KEA-30m',
       callback_data: `stat_show:${symbol}:kea_alpha`,
     });
   }
+  if (activeMode !== 'supertrend') {
+    switchBtns.push({
+      text: 'SuperTrend',
+      callback_data: `stat_show:${symbol}:supertrend`,
+    });
+  }
   if (activeMode !== 'both') {
-    switchRow.push({
-      text: 'Все 3',
+    switchBtns.push({
+      text: 'Все 4',
       callback_data: `stat_show:${symbol}:both`,
     });
   }
 
+  const switchRows: { text: string; callback_data: string }[][] = [];
+  for (let i = 0; i < switchBtns.length; i += 2) {
+    switchRows.push(switchBtns.slice(i, i + 2));
+  }
+
   return {
     inline_keyboard: [
-      switchRow,
+      ...switchRows,
       [
         {
           text: '🔄 Обновить',
@@ -732,9 +773,15 @@ export interface TelegramStatsProvider {
     rsi_bb: StrategyPairStats;
     bj_bot: StrategyPairStats;
     kea_alpha?: StrategyPairStats;
+    supertrend?: StrategyPairStats;
   }>;
   getAllSummary30m: () => Promise<
-    { rsi: StrategyPairStats; bj: StrategyPairStats; kea?: StrategyPairStats }[]
+    {
+      rsi: StrategyPairStats;
+      bj: StrategyPairStats;
+      kea?: StrategyPairStats;
+      st?: StrategyPairStats;
+    }[]
   >;
   getMarketOverview4h?: () => Promise<MarketOverview4hRow[]>;
   getTelegramConfig?: () => TelegramConfig;
@@ -777,7 +824,8 @@ async function buildTopPairsMessageAndKeyboard(
   strategyConfig: RsiBbStrategyConfig,
   bjConfig: BjBotConfig,
   statsProvider?: TelegramStatsProvider,
-  keaConfig: KeaConfig = DEFAULT_KEA_CONFIG
+  keaConfig: KeaConfig = DEFAULT_KEA_CONFIG,
+  supertrendConfig: SuperTrendConfig = DEFAULT_SUPERTREND_CONFIG
 ): Promise<{ html: string; keyboard: Record<string, unknown> }> {
   const rows = statsProvider
     ? await statsProvider.getAllSummary30m()
@@ -797,7 +845,8 @@ async function buildTopPairsMessageAndKeyboard(
               'rsi_bb',
               '30m',
               trend4hTimeline,
-              keaConfig
+              keaConfig,
+              supertrendConfig
             ),
             bj: evaluateStrategyStats(
               market30m.candles,
@@ -807,7 +856,8 @@ async function buildTopPairsMessageAndKeyboard(
               'bj_bot',
               '30m',
               trend4hTimeline,
-              keaConfig
+              keaConfig,
+              supertrendConfig
             ),
             kea: evaluateStrategyStats(
               market30m.candles,
@@ -817,7 +867,19 @@ async function buildTopPairsMessageAndKeyboard(
               'kea_alpha',
               '30m',
               trend4hTimeline,
-              keaConfig
+              keaConfig,
+              supertrendConfig
+            ),
+            st: evaluateStrategyStats(
+              market30m.candles,
+              strategyConfig,
+              bjConfig,
+              asset.symbol,
+              'supertrend',
+              '30m',
+              trend4hTimeline,
+              keaConfig,
+              supertrendConfig
             ),
           };
         })
@@ -828,6 +890,7 @@ async function buildTopPairsMessageAndKeyboard(
     if (r.rsi.totalTrades > 0) flattened.push(r.rsi);
     if (r.bj.totalTrades > 0) flattened.push(r.bj);
     if (r.kea && r.kea.totalTrades > 0) flattened.push(r.kea);
+    if (r.st && r.st.totalTrades > 0) flattened.push(r.st);
   }
 
   flattened.sort((a, b) => {
@@ -845,6 +908,8 @@ async function buildTopPairsMessageAndKeyboard(
               ? 'RSI+BB'
               : st.strategyId === 'bj_bot'
               ? 'Bj Bot'
+              : st.strategyId === 'supertrend'
+              ? 'SuperTrend'
               : 'KEA-30m';
           const pnlSign = st.totalPnlPercent >= 0 ? '+' : '';
           return `${medal} <b>${getAssetPairLabel(st.symbol)} · ${stratShort}</b>\n   WR <b>${st.winRate.toFixed(
@@ -867,6 +932,8 @@ async function buildTopPairsMessageAndKeyboard(
         ? 'RSI+BB'
         : st.strategyId === 'bj_bot'
         ? 'BjBot'
+        : st.strategyId === 'supertrend'
+        ? 'SuperT'
         : 'KEA'
     }`,
     callback_data: `stat_show:${st.symbol}:${st.strategyId}`,
@@ -935,7 +1002,8 @@ export async function processTelegramBotUpdate(
   strategyConfig: RsiBbStrategyConfig,
   bjConfig: BjBotConfig,
   statsProvider?: TelegramStatsProvider,
-  keaConfig: KeaConfig = DEFAULT_KEA_CONFIG
+  keaConfig: KeaConfig = DEFAULT_KEA_CONFIG,
+  supertrendConfig: SuperTrendConfig = DEFAULT_SUPERTREND_CONFIG
 ): Promise<void> {
   const token = botToken.trim();
   if (!token) return;
@@ -996,35 +1064,58 @@ export async function processTelegramBotUpdate(
     if (data.startsWith('stat_show:')) {
       const parts = data.split(':');
       const sym = (parts[1] || 'BTCUSDT') as CryptoSymbol;
-      const mode = (parts[2] || 'both') as 'rsi_bb' | 'bj_bot' | 'kea_alpha' | 'both';
+      const mode = (parts[2] || 'both') as
+        | 'rsi_bb'
+        | 'bj_bot'
+        | 'kea_alpha'
+        | 'supertrend'
+        | 'both';
       const asset = CRYPTO_ASSETS.find((a) => a.symbol === sym) || CRYPTO_ASSETS[0];
 
       let rsiStats: StrategyPairStats;
       let bjStats: StrategyPairStats;
       let keaStats: StrategyPairStats;
+      let stStats: StrategyPairStats;
 
       if (statsProvider) {
         const pair = await statsProvider.getPairStats30m(asset.symbol);
         rsiStats = pair.rsi_bb;
         bjStats = pair.bj_bot;
-        if (pair.kea_alpha) {
+        if (pair.kea_alpha && pair.supertrend) {
           keaStats = pair.kea_alpha;
+          stStats = pair.supertrend;
         } else {
           const [market30m, market4h] = await Promise.all([
             fetchHistoricalCandles(exchange, '30m', 1000, asset.symbol),
             fetchHistoricalCandles(exchange, '4h', 400, asset.symbol),
           ]);
           const trend4hTimeline = build4hTrendTimeline(asset.symbol, market4h.candles);
-          keaStats = evaluateStrategyStats(
-            market30m.candles,
-            strategyConfig,
-            bjConfig,
-            asset.symbol,
-            'kea_alpha',
-            '30m',
-            trend4hTimeline,
-            keaConfig
-          );
+          keaStats =
+            pair.kea_alpha ||
+            evaluateStrategyStats(
+              market30m.candles,
+              strategyConfig,
+              bjConfig,
+              asset.symbol,
+              'kea_alpha',
+              '30m',
+              trend4hTimeline,
+              keaConfig,
+              supertrendConfig
+            );
+          stStats =
+            pair.supertrend ||
+            evaluateStrategyStats(
+              market30m.candles,
+              strategyConfig,
+              bjConfig,
+              asset.symbol,
+              'supertrend',
+              '30m',
+              trend4hTimeline,
+              keaConfig,
+              supertrendConfig
+            );
         }
       } else {
         const [market30m, market4h] = await Promise.all([
@@ -1040,7 +1131,8 @@ export async function processTelegramBotUpdate(
           'rsi_bb',
           '30m',
           trend4hTimeline,
-          keaConfig
+          keaConfig,
+          supertrendConfig
         );
         bjStats = evaluateStrategyStats(
           market30m.candles,
@@ -1050,7 +1142,8 @@ export async function processTelegramBotUpdate(
           'bj_bot',
           '30m',
           trend4hTimeline,
-          keaConfig
+          keaConfig,
+          supertrendConfig
         );
         keaStats = evaluateStrategyStats(
           market30m.candles,
@@ -1060,7 +1153,19 @@ export async function processTelegramBotUpdate(
           'kea_alpha',
           '30m',
           trend4hTimeline,
-          keaConfig
+          keaConfig,
+          supertrendConfig
+        );
+        stStats = evaluateStrategyStats(
+          market30m.candles,
+          strategyConfig,
+          bjConfig,
+          asset.symbol,
+          'supertrend',
+          '30m',
+          trend4hTimeline,
+          keaConfig,
+          supertrendConfig
         );
       }
 
@@ -1071,7 +1176,9 @@ export async function processTelegramBotUpdate(
           ? formatTelegramStrategyStatsReport(bjStats)
           : mode === 'kea_alpha'
           ? formatTelegramStrategyStatsReport(keaStats)
-          : formatTelegramBothStrategiesReport(rsiStats, bjStats, keaStats);
+          : mode === 'supertrend'
+          ? formatTelegramStrategyStatsReport(stStats)
+          : formatTelegramBothStrategiesReport(rsiStats, bjStats, keaStats, stStats);
 
       await editOrSendTelegramMessage(
         token,
@@ -1101,7 +1208,8 @@ export async function processTelegramBotUpdate(
                 'rsi_bb',
                 '30m',
                 trend4hTimeline,
-                keaConfig
+                keaConfig,
+                supertrendConfig
               );
               const bj = evaluateStrategyStats(
                 market30m.candles,
@@ -1111,7 +1219,8 @@ export async function processTelegramBotUpdate(
                 'bj_bot',
                 '30m',
                 trend4hTimeline,
-                keaConfig
+                keaConfig,
+                supertrendConfig
               );
               const kea = evaluateStrategyStats(
                 market30m.candles,
@@ -1121,9 +1230,21 @@ export async function processTelegramBotUpdate(
                 'kea_alpha',
                 '30m',
                 trend4hTimeline,
-                keaConfig
+                keaConfig,
+                supertrendConfig
               );
-              return { rsi, bj, kea };
+              const st = evaluateStrategyStats(
+                market30m.candles,
+                strategyConfig,
+                bjConfig,
+                asset.symbol,
+                'supertrend',
+                '30m',
+                trend4hTimeline,
+                keaConfig,
+                supertrendConfig
+              );
+              return { rsi, bj, kea, st };
             })
           );
 
@@ -1144,7 +1265,8 @@ export async function processTelegramBotUpdate(
         strategyConfig,
         bjConfig,
         statsProvider,
-        keaConfig
+        keaConfig,
+        supertrendConfig
       );
       await editOrSendTelegramMessage(token, chatId, messageId, html, keyboard);
       return;
@@ -1234,7 +1356,8 @@ export async function processTelegramBotUpdate(
         strategyConfig,
         bjConfig,
         statsProvider,
-        keaConfig
+        keaConfig,
+        supertrendConfig
       );
       await editOrSendTelegramMessage(token, chatId, undefined, html, keyboard);
       return;
