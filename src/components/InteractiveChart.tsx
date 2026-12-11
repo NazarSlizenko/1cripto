@@ -4,6 +4,7 @@
  */
 
 import React, { useState, useRef, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import {
   BjBotBarPoint,
   BjBotConfig,
@@ -34,6 +35,8 @@ import {
   ChevronDown,
   Clock,
   HelpCircle,
+  Maximize2,
+  Minimize2,
 } from 'lucide-react';
 
 interface InteractiveChartProps {
@@ -114,6 +117,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   // Нижний осциллятор
   const [subChart, setSubChart] = useState<SubChartType>('rsi');
 
+  // Полноэкранный режим графика (в нём доступны все таймфреймы и меню индикаторов)
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fsSize, setFsSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
+
   // Выпадающие меню: Криптовалюты и Индикаторы
   const [isCryptoMenuOpen, setIsCryptoMenuOpen] = useState(false);
   const [isIndicatorsMenuOpen, setIsIndicatorsMenuOpen] = useState(false);
@@ -129,20 +139,63 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   const [priceScaleStretch, setPriceScaleStretch] = useState(1.0);
   const [priceVerticalPan, setPriceVerticalPan] = useState(0.0);
 
+  // Масштабирование нижней панели осциллятора (RSI / MACD / Stoch): А, Л, +, - и высота панели
+  const [subAutoScale, setSubAutoScale] = useState(true);
+  const [isSubLogScale, setIsSubLogScale] = useState(false);
+  const [subScaleStretch, setSubScaleStretch] = useState(1.0);
+  const [subVerticalPan, setSubVerticalPan] = useState(0.0);
+  const [subChartRatio, setSubChartRatio] = useState(0.22);
+
   // Горизонтальный зум и сдвиг
   const [visibleCount, setVisibleCount] = useState(80);
   const [panOffset, setPanOffset] = useState(0);
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [isHoveringPriceAxis, setIsHoveringPriceAxis] = useState(false);
+  const [isHoveringSubAxis, setIsHoveringSubAxis] = useState(false);
+  const [isHoveringSplitter, setIsHoveringSplitter] = useState(false);
 
   // Рефы для плавного перетаскивания (через window, чтобы не срывалось при выходе курсора)
-  const dragModeRef = useRef<'none' | 'pan' | 'priceAxis'>('none');
+  const dragModeRef = useRef<'none' | 'pan' | 'priceAxis' | 'subAxis' | 'splitter'>('none');
+  const dragStartAreaRef = useRef<'main' | 'sub'>('main');
   const dragStartXRef = useRef(0);
   const dragStartYRef = useRef(0);
   const dragStartOffsetRef = useRef(0);
   const dragStartStretchRef = useRef(1.0);
   const dragStartVertPanRef = useRef(0.0);
+  const dragStartSubStretchRef = useRef(1.0);
+  const dragStartSubVertPanRef = useRef(0.0);
   const svgContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const exitFullscreenRef = useRef<() => void>(() => {});
+  exitFullscreenRef.current = () => {
+    setIsFullscreen(false);
+    setIsIndicatorsMenuOpen(false);
+    setIsCryptoMenuOpen(false);
+    setExpandedSettingsId(null);
+    if (timeframe !== '30m') {
+      onTimeframeChange('30m');
+    }
+  };
+
+  useEffect(() => {
+    if (!isFullscreen) {
+      setFsSize({ width: 0, height: 0 });
+      return;
+    }
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        exitFullscreenRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      document.body.style.overflow = prevOverflow;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isFullscreen]);
 
   // Текущее живое время для нижней панели под графиком
   const [currentTime, setCurrentTime] = useState<Date>(() => new Date());
@@ -158,15 +211,36 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     setPriceScaleStretch(1.0);
     setPriceVerticalPan(0.0);
     setIsAutoScale(true);
+    setSubScaleStretch(1.0);
+    setSubVerticalPan(0.0);
+    setSubAutoScale(true);
   }, [timeframe, symbol]);
+
+  // На главном компактном графике отображаются метки сигналов всех стратегий, объём, полосы Боллинджера и нижний RSI;
+  // линии остальных индикаторов, таймфреймы и меню настроек открываются в полноэкранном режиме.
+  const effectiveShowBB = isFullscreen ? showBB : true;
+  const effectiveShowBjBot = isFullscreen ? showBjBot : false;
+  const effectiveShowKeaAlpha = isFullscreen ? showKeaAlpha : false;
+  const effectiveShowSuperTrend = isFullscreen ? showSuperTrend : false;
+  const effectiveShowEmaFast = isFullscreen ? showEmaFast : false;
+  const effectiveShowEmaSlow = isFullscreen ? showEmaSlow : false;
+  const effectiveShowVolume = isFullscreen ? showVolume : true;
+  const effectiveShowSignals = isFullscreen ? showSignals : true;
+  const effectiveSubChart: SubChartType = isFullscreen ? subChart : 'rsi';
 
   const maxVisible = Math.max(20, candles.length);
   const clampedVisibleCount = Math.min(maxVisible, Math.max(20, visibleCount));
   const maxPanOffset = Math.max(0, candles.length - clampedVisibleCount);
-  const clampedPanOffset = Math.min(maxPanOffset, Math.max(0, panOffset));
+  const minPanOffset = -Math.max(15, Math.floor(clampedVisibleCount * 0.7));
+  const clampedPanOffset = Math.min(maxPanOffset, Math.max(minPanOffset, panOffset));
+  const rightEmptySlots = Math.max(0, -clampedPanOffset);
+  const candleWindowCount = Math.max(5, clampedVisibleCount - rightEmptySlots);
 
-  const endIndex = Math.max(0, candles.length - clampedPanOffset);
-  const startIndex = Math.max(0, endIndex - clampedVisibleCount);
+  const endIndex = Math.max(
+    0,
+    Math.min(candles.length, candles.length - Math.max(0, clampedPanOffset))
+  );
+  const startIndex = Math.max(0, endIndex - candleWindowCount);
 
   const visibleCandles = candles.slice(startIndex, endIndex);
   const visibleIndicators = indicators.slice(startIndex, endIndex);
@@ -195,36 +269,109 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     setIsAutoScale(true);
     setPriceScaleStretch(1.0);
     setPriceVerticalPan(0.0);
+    setSubAutoScale(true);
+    setSubScaleStretch(1.0);
+    setSubVerticalPan(0.0);
+    setSubChartRatio(0.22);
   };
 
-  // Глобальные обработчики мыши во время перетаскивания, чтобы растяжение шкалы цен работало идеально плавно
+  // SVG dimensions (адаптивно заполняет полноэкранный контейнер; высота нижней панели регулируется перетаскиванием границы)
+  const hasFsSize = isFullscreen && fsSize.width > 0 && fsSize.height > 0;
+  const width = hasFsSize
+    ? Math.max(600, Math.min(1600, Math.round(fsSize.width)))
+    : 1000;
+  const totalHeight = hasFsSize
+    ? Math.max(420, Math.round(width * (fsSize.height / fsSize.width)))
+    : 420 + 130 + 34;
+  const clampedSubRatio = Math.max(0.12, Math.min(0.72, subChartRatio));
+  const subHeight = Math.max(90, Math.round(totalHeight * clampedSubRatio));
+  const mainHeight = Math.max(120, totalHeight - subHeight - 34);
+  const padLeft = 16;
+  const padRight = 88;
+  const padTop = 22;
+  const padBottom = 18;
+
+  const plotWidth = width - padLeft - padRight;
+  const plotHeight = mainHeight - padTop - padBottom;
+
+  const latestDragMetricsRef = useRef({
+    clampedVisibleCount,
+    maxPanOffset,
+    minPanOffset,
+    isAutoScale,
+    subAutoScale,
+    mainHeight,
+    subHeight,
+    totalHeight,
+  });
+  latestDragMetricsRef.current = {
+    clampedVisibleCount,
+    maxPanOffset,
+    minPanOffset,
+    isAutoScale,
+    subAutoScale,
+    mainHeight,
+    subHeight,
+    totalHeight,
+  };
+
+  // Глобальные обработчики мыши во время перетаскивания (сдвиг по X и Y, растяжение осей и границы осциллятора)
   useEffect(() => {
     const handleWindowMouseMove = (e: MouseEvent) => {
       if (dragModeRef.current === 'none' || !svgContainerRef.current) return;
       const rect = svgContainerRef.current.getBoundingClientRect();
+      const m = latestDragMetricsRef.current;
+
+      if (dragModeRef.current === 'splitter') {
+        const relY = e.clientY - rect.top;
+        const svgY = (relY / Math.max(1, rect.height)) * m.totalHeight;
+        const nextSubHeight = m.totalHeight - 34 - svgY;
+        const nextRatio = Math.max(0.12, Math.min(0.72, nextSubHeight / m.totalHeight));
+        setSubChartRatio(nextRatio);
+        return;
+      }
 
       if (dragModeRef.current === 'priceAxis') {
         const dy = e.clientY - dragStartYRef.current;
-        // Тянем вверх (dy < 0) -> уменьшаем множитель диапазона (растягиваем свечи по вертикали)
-        // Тянем вниз (dy > 0) -> увеличиваем множитель диапазона (сжимаем свечи по вертикали)
         const factor = Math.exp(dy * 0.0065);
         const nextStretch = Math.max(0.12, Math.min(8.0, dragStartStretchRef.current * factor));
         setPriceScaleStretch(nextStretch);
         return;
       }
 
+      if (dragModeRef.current === 'subAxis') {
+        const dy = e.clientY - dragStartYRef.current;
+        const factor = Math.exp(dy * 0.0065);
+        const nextStretch = Math.max(0.2, Math.min(4.0, dragStartSubStretchRef.current * factor));
+        setSubScaleStretch(nextStretch);
+        return;
+      }
+
       if (dragModeRef.current === 'pan') {
         const dx = e.clientX - dragStartXRef.current;
         const dy = e.clientY - dragStartYRef.current;
-        const pixelsPerCandle = Math.max(2, (rect.width - 88) / clampedVisibleCount);
+        const pixelsPerCandle = Math.max(2, (rect.width - 88) / m.clampedVisibleCount);
         const candleShift = Math.round(dx / pixelsPerCandle);
         setPanOffset(
-          Math.min(maxPanOffset, Math.max(0, dragStartOffsetRef.current + candleShift))
+          Math.min(m.maxPanOffset, Math.max(m.minPanOffset, dragStartOffsetRef.current + candleShift))
         );
 
-        if (!isAutoScale) {
-          const vertRatio = dy / Math.max(100, rect.height * 0.7);
-          setPriceVerticalPan(dragStartVertPanRef.current + vertRatio);
+        if (dragStartAreaRef.current === 'sub') {
+          if (!m.subAutoScale || Math.abs(dy) > 6) {
+            if (m.subAutoScale) setSubAutoScale(false);
+            const subPx = Math.max(60, (m.subHeight / m.totalHeight) * rect.height);
+            const vertRatio = dy / subPx;
+            setSubVerticalPan(
+              Math.max(-2.5, Math.min(2.5, dragStartSubVertPanRef.current + vertRatio))
+            );
+          }
+        } else if (!m.isAutoScale || Math.abs(dy) > 6) {
+          if (m.isAutoScale) setIsAutoScale(false);
+          const mainPx = Math.max(80, (m.mainHeight / m.totalHeight) * rect.height);
+          const vertRatio = dy / mainPx;
+          setPriceVerticalPan(
+            Math.max(-2.5, Math.min(2.5, dragStartVertPanRef.current + vertRatio))
+          );
         }
       }
     };
@@ -239,7 +386,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
       window.removeEventListener('mousemove', handleWindowMouseMove);
       window.removeEventListener('mouseup', handleWindowMouseUp);
     };
-  }, [clampedVisibleCount, maxPanOffset, isAutoScale]);
+  }, []);
 
   const wheelHandlerRef = useRef<(e: WheelEvent) => void>(() => {});
   wheelHandlerRef.current = (e: WheelEvent) => {
@@ -248,21 +395,30 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     const rect = svgContainerRef.current.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
     const relX = e.clientX - rect.left;
-    const svgX = (relX / rect.width) * 1000;
+    const relY = e.clientY - rect.top;
+    const svgX = (relX / rect.width) * width;
+    const svgY = (relY / rect.height) * totalHeight;
 
-    // Если крутим колесико прямо над правой шкалой цен — растягиваем/сжимаем цену по вертикали
-    if (svgX >= 1000 - 88 - 10) {
-      setIsAutoScale(false);
-      setPriceScaleStretch((prev) =>
-        Math.max(0.12, Math.min(8.0, prev * (e.deltaY > 0 ? 1.12 : 0.89)))
-      );
+    // Если крутим колесико прямо над правой шкалой — растягиваем/сжимаем цену или осциллятор по вертикали
+    if (svgX >= width - padRight - 10) {
+      if (svgY >= mainHeight) {
+        setSubAutoScale(false);
+        setSubScaleStretch((prev) =>
+          Math.max(0.2, Math.min(4.0, prev * (e.deltaY > 0 ? 1.12 : 0.89)))
+        );
+      } else {
+        setIsAutoScale(false);
+        setPriceScaleStretch((prev) =>
+          Math.max(0.12, Math.min(8.0, prev * (e.deltaY > 0 ? 1.12 : 0.89)))
+        );
+      }
       return;
     }
 
     if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
       const step = Math.round(e.deltaX / 8);
       setPanOffset((prev) =>
-        Math.min(maxPanOffset, Math.max(0, prev - step))
+        Math.min(maxPanOffset, Math.max(minPanOffset, prev - step))
       );
     } else {
       handleZoom(e.deltaY);
@@ -278,42 +434,60 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     return () => {
       el.removeEventListener('wheel', listener);
     };
-  }, [hasVisibleCandles]);
+  }, [hasVisibleCandles, isFullscreen]);
 
-  // SVG dimensions
-  const width = 1000;
-  const mainHeight = 420;
-  const subHeight = 130;
-  const totalHeight = mainHeight + subHeight + 34;
-  const padLeft = 16;
-  const padRight = 88;
-  const padTop = 22;
-  const padBottom = 18;
-
-  const plotWidth = width - padLeft - padRight;
-  const plotHeight = mainHeight - padTop - padBottom;
+  useEffect(() => {
+    if (!isFullscreen || !hasVisibleCandles) return;
+    const el = svgContainerRef.current;
+    if (!el) return;
+    const updateSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setFsSize({ width: rect.width, height: rect.height });
+      }
+    };
+    updateSize();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isFullscreen, hasVisibleCandles]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!svgContainerRef.current) return;
     const rect = svgContainerRef.current.getBoundingClientRect();
     const relX = e.clientX - rect.left;
+    const relY = e.clientY - rect.top;
     const svgX = (relX / rect.width) * width;
+    const svgY = (relY / rect.height) * totalHeight;
 
     // Закрываем открытые попапы при клике на график
     if (isCryptoMenuOpen) setIsCryptoMenuOpen(false);
     if (isIndicatorsMenuOpen) setIsIndicatorsMenuOpen(false);
 
-    if (svgX >= width - padRight - 10) {
-      dragModeRef.current = 'priceAxis';
+    if (svgX < width - padRight - 10 && Math.abs(svgY - mainHeight) <= 10) {
+      dragModeRef.current = 'splitter';
       dragStartYRef.current = e.clientY;
-      dragStartStretchRef.current = priceScaleStretch;
-      setIsAutoScale(false);
+    } else if (svgX >= width - padRight - 10) {
+      if (svgY >= mainHeight) {
+        dragModeRef.current = 'subAxis';
+        dragStartYRef.current = e.clientY;
+        dragStartSubStretchRef.current = subScaleStretch;
+        setSubAutoScale(false);
+      } else {
+        dragModeRef.current = 'priceAxis';
+        dragStartYRef.current = e.clientY;
+        dragStartStretchRef.current = priceScaleStretch;
+        setIsAutoScale(false);
+      }
     } else {
       dragModeRef.current = 'pan';
+      dragStartAreaRef.current = svgY >= mainHeight ? 'sub' : 'main';
       dragStartXRef.current = e.clientX;
       dragStartYRef.current = e.clientY;
       dragStartOffsetRef.current = clampedPanOffset;
-      dragStartVertPanRef.current = priceVerticalPan;
+      dragStartVertPanRef.current = isAutoScale ? 0.0 : priceVerticalPan;
+      dragStartSubVertPanRef.current = subAutoScale ? 0.0 : subVerticalPan;
     }
   };
 
@@ -321,18 +495,29 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     if (!svgContainerRef.current) return;
     const rect = svgContainerRef.current.getBoundingClientRect();
     const relX = e.clientX - rect.left;
+    const relY = e.clientY - rect.top;
     const svgX = (relX / rect.width) * width;
+    const svgY = (relY / rect.height) * totalHeight;
 
-    setIsHoveringPriceAxis(svgX >= width - padRight - 10);
+    const overSplitter = svgX < width - padRight - 10 && Math.abs(svgY - mainHeight) <= 10;
+    const overRightAxis = svgX >= width - padRight - 10;
+    setIsHoveringSplitter(overSplitter);
+    setIsHoveringPriceAxis(overRightAxis && svgY < mainHeight);
+    setIsHoveringSubAxis(overRightAxis && svgY >= mainHeight);
 
-    if (dragModeRef.current !== 'none') {
+    if (dragModeRef.current !== 'none' || overSplitter) {
       setHoverIndex(null);
       return;
     }
 
+    const slotsForHover = Math.max(1, visibleCandles.length + rightEmptySlots);
     if (svgX >= padLeft && svgX <= width - padRight && visibleCandles.length > 0) {
-      const idx = Math.floor(((svgX - padLeft) / plotWidth) * visibleCandles.length);
-      setHoverIndex(Math.max(0, Math.min(visibleCandles.length - 1, idx)));
+      const idx = Math.floor(((svgX - padLeft) / plotWidth) * slotsForHover);
+      if (idx >= 0 && idx < visibleCandles.length) {
+        setHoverIndex(idx);
+      } else {
+        setHoverIndex(null);
+      }
     } else {
       setHoverIndex(null);
     }
@@ -342,19 +527,33 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     if (e.touches.length === 1 && svgContainerRef.current) {
       const rect = svgContainerRef.current.getBoundingClientRect();
       const relX = e.touches[0].clientX - rect.left;
+      const relY = e.touches[0].clientY - rect.top;
       const svgX = (relX / rect.width) * width;
+      const svgY = (relY / rect.height) * totalHeight;
 
-      if (svgX >= width - padRight - 15) {
-        dragModeRef.current = 'priceAxis';
+      if (svgX < width - padRight - 15 && Math.abs(svgY - mainHeight) <= 16) {
+        dragModeRef.current = 'splitter';
         dragStartYRef.current = e.touches[0].clientY;
-        dragStartStretchRef.current = priceScaleStretch;
-        setIsAutoScale(false);
+      } else if (svgX >= width - padRight - 15) {
+        if (svgY >= mainHeight) {
+          dragModeRef.current = 'subAxis';
+          dragStartYRef.current = e.touches[0].clientY;
+          dragStartSubStretchRef.current = subScaleStretch;
+          setSubAutoScale(false);
+        } else {
+          dragModeRef.current = 'priceAxis';
+          dragStartYRef.current = e.touches[0].clientY;
+          dragStartStretchRef.current = priceScaleStretch;
+          setIsAutoScale(false);
+        }
       } else {
         dragModeRef.current = 'pan';
+        dragStartAreaRef.current = svgY >= mainHeight ? 'sub' : 'main';
         dragStartXRef.current = e.touches[0].clientX;
         dragStartYRef.current = e.touches[0].clientY;
         dragStartOffsetRef.current = clampedPanOffset;
-        dragStartVertPanRef.current = priceVerticalPan;
+        dragStartVertPanRef.current = isAutoScale ? 0.0 : priceVerticalPan;
+        dragStartSubVertPanRef.current = subAutoScale ? 0.0 : subVerticalPan;
       }
     }
   };
@@ -363,6 +562,14 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     if (e.touches.length !== 1 || !svgContainerRef.current) return;
     const rect = svgContainerRef.current.getBoundingClientRect();
 
+    if (dragModeRef.current === 'splitter') {
+      const relY = e.touches[0].clientY - rect.top;
+      const svgY = (relY / Math.max(1, rect.height)) * totalHeight;
+      const nextSubHeight = totalHeight - 34 - svgY;
+      setSubChartRatio(Math.max(0.12, Math.min(0.72, nextSubHeight / totalHeight)));
+      return;
+    }
+
     if (dragModeRef.current === 'priceAxis') {
       const dy = e.touches[0].clientY - dragStartYRef.current;
       const factor = Math.exp(dy * 0.0065);
@@ -370,13 +577,37 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
       return;
     }
 
+    if (dragModeRef.current === 'subAxis') {
+      const dy = e.touches[0].clientY - dragStartYRef.current;
+      const factor = Math.exp(dy * 0.0065);
+      setSubScaleStretch(Math.max(0.2, Math.min(4.0, dragStartSubStretchRef.current * factor)));
+      return;
+    }
+
     if (dragModeRef.current === 'pan') {
       const dx = e.touches[0].clientX - dragStartXRef.current;
+      const dy = e.touches[0].clientY - dragStartYRef.current;
       const pixelsPerCandle = Math.max(2, (rect.width - padRight) / clampedVisibleCount);
       const candleShift = Math.round(dx / pixelsPerCandle);
       setPanOffset(
-        Math.min(maxPanOffset, Math.max(0, dragStartOffsetRef.current + candleShift))
+        Math.min(maxPanOffset, Math.max(minPanOffset, dragStartOffsetRef.current + candleShift))
       );
+
+      if (dragStartAreaRef.current === 'sub') {
+        if (!subAutoScale || Math.abs(dy) > 8) {
+          if (subAutoScale) setSubAutoScale(false);
+          const subPx = Math.max(60, (subHeight / totalHeight) * rect.height);
+          setSubVerticalPan(
+            Math.max(-2.5, Math.min(2.5, dragStartSubVertPanRef.current + dy / subPx))
+          );
+        }
+      } else if (!isAutoScale || Math.abs(dy) > 8) {
+        if (isAutoScale) setIsAutoScale(false);
+        const mainPx = Math.max(80, (mainHeight / totalHeight) * rect.height);
+        setPriceVerticalPan(
+          Math.max(-2.5, Math.min(2.5, dragStartVertPanRef.current + dy / mainPx))
+        );
+      }
     }
   };
 
@@ -385,11 +616,30 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
   };
 
   if (visibleCandles.length === 0) {
-    return (
-      <div className="bg-[#11151D] border border-white/[0.08] rounded-xl h-[360px] sm:h-[520px] flex items-center justify-center text-slate-400 text-sm">
-        Загрузка графика {symbol}...
+    const loadingNode = (
+      <div
+        className={
+          isFullscreen
+            ? 'fixed inset-0 z-[200] bg-[#11151D] flex flex-col items-center justify-center gap-3 text-slate-400 text-sm'
+            : 'bg-[#11151D] border border-white/[0.08] rounded-xl h-[360px] sm:h-[520px] flex items-center justify-center text-slate-400 text-sm'
+        }
+      >
+        <span>Загрузка графика {symbol}...</span>
+        {isFullscreen && (
+          <button
+            type="button"
+            onClick={() => exitFullscreenRef.current()}
+            className="px-3 py-1.5 rounded-lg bg-[#171C26] hover:bg-[#1E2532] border border-white/[0.1] text-slate-200 text-xs font-medium flex items-center gap-1.5"
+          >
+            <Minimize2 className="w-3.5 h-3.5 text-sky-400" />
+            <span>Свернуть</span>
+          </button>
+        )}
       </div>
     );
+    return isFullscreen && typeof document !== 'undefined'
+      ? createPortal(loadingNode, document.body)
+      : loadingNode;
   }
 
   // Вычисление базового диапазона цен видимых свечей
@@ -403,13 +653,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     if (c.volume > maxVolume) maxVolume = c.volume;
 
     const ind = visibleIndicators[idx];
-    if (showBB && ind) {
+    if (effectiveShowBB && ind) {
       if (!isNaN(ind.bbLower) && ind.bbLower < rawMinPrice) rawMinPrice = ind.bbLower;
       if (!isNaN(ind.bbUpper) && ind.bbUpper > rawMaxPrice) rawMaxPrice = ind.bbUpper;
     }
 
     const stBar = visibleSupertrendBars[idx];
-    if (showSuperTrend && stBar) {
+    if (effectiveShowSuperTrend && stBar) {
       const stVal = stBar.trend === 1 ? stBar.up : stBar.dn;
       if (Number.isFinite(stVal) && stVal > 0) {
         if (stVal < rawMinPrice) rawMinPrice = stVal;
@@ -424,11 +674,13 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
 
   const centerPrice = (rawMaxPrice + rawMinPrice) / 2 + effectiveVertShift;
   const halfSpan = (baseSpan * effectiveStretch) / 2;
-  const minPrice = Math.max(rawMinPrice * 0.01, centerPrice - halfSpan);
-  const maxPrice = Math.max(minPrice * 1.0005, centerPrice + halfSpan);
+  const minCenter = rawMinPrice * 0.01 + halfSpan;
+  const clampedCenter = Math.max(minCenter, centerPrice);
+  const minPrice = clampedCenter - halfSpan;
+  const maxPrice = Math.max(minPrice * 1.0005, clampedCenter + halfSpan);
   const priceRange = Math.max(1e-6, maxPrice - minPrice);
 
-  const totalSlots = Math.max(1, visibleCandles.length);
+  const totalSlots = Math.max(1, visibleCandles.length + rightEmptySlots);
   const slotWidth = plotWidth / totalSlots;
   const candleWidth = Math.max(2.5, Math.min(13, slotWidth * 0.66));
 
@@ -448,16 +700,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     return padTop + plotHeight - ((price - minPrice) / priceRange) * plotHeight;
   };
 
-  // Sub-chart helpers
+  // Sub-chart helpers (с поддержкой масштабирования +/-, А и логарифмической шкалы Л)
   const subTop = mainHeight + 18;
   const subPlotHeight = subHeight - 24;
-  const getOscY = (val: number, minV: number = 0, maxV: number = 100) => {
-    const clamped = Math.max(minV, Math.min(maxV, val));
-    return subTop + subPlotHeight - ((clamped - minV) / Math.max(1e-5, maxV - minV)) * subPlotHeight;
-  };
 
   let macdAbsMax = 0.001;
-  if (subChart === 'macd') {
+  if (effectiveSubChart === 'macd') {
     visibleIndicators.forEach((ind) => {
       macdAbsMax = Math.max(
         macdAbsMax,
@@ -468,6 +716,42 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     });
     macdAbsMax *= 1.15;
   }
+
+  const effectiveSubStretch = subAutoScale ? 1.0 : subScaleStretch;
+  const rsiMin = 50 - 50 * effectiveSubStretch + subVerticalPan * 100 * effectiveSubStretch;
+  const rsiMax = 50 + 50 * effectiveSubStretch + subVerticalPan * 100 * effectiveSubStretch;
+  const macdSpanHalf = macdAbsMax * effectiveSubStretch;
+  const macdShift = subVerticalPan * macdAbsMax * 2 * effectiveSubStretch;
+  const macdMin = -macdSpanHalf + macdShift;
+  const macdMax = macdSpanHalf + macdShift;
+
+  const formatMacdTick = (val: number) => {
+    const abs = Math.abs(val);
+    if (abs < 1e-9) return '0';
+    if (abs >= 100) return val.toFixed(0);
+    if (abs >= 1) return val.toFixed(2);
+    if (abs >= 0.01) return val.toFixed(4);
+    return val.toFixed(6);
+  };
+
+  const getOscY = (val: number, minV: number = rsiMin, maxV: number = rsiMax) => {
+    if (isSubLogScale) {
+      const transform =
+        effectiveSubChart === 'macd'
+          ? (v: number) => {
+              const ref = Math.max(1e-8, macdAbsMax * 0.2);
+              return Math.sign(v) * Math.log1p(Math.abs(v) / ref);
+            }
+          : (v: number) => (v >= 0 ? Math.log1p(v / 5) : -Math.log1p(-v / 5));
+      const tMin = transform(minV);
+      const tMax = transform(maxV);
+      const tVal = transform(val);
+      const ratio = (tVal - tMin) / Math.max(1e-8, tMax - tMin);
+      return subTop + subPlotHeight - ratio * subPlotHeight;
+    }
+    const ratio = (val - minV) / Math.max(1e-8, maxV - minV);
+    return subTop + subPlotHeight - ratio * subPlotHeight;
+  };
 
   const buildLinePath = (values: { idx: number; val: number }[]) => {
     if (values.length === 0) return '';
@@ -496,28 +780,28 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
       : '';
 
   const rsiPath = visibleIndicators
-    .map((ind, idx) => `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.rsi, 0, 100).toFixed(1)}`)
+    .map((ind, idx) => `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.rsi, rsiMin, rsiMax).toFixed(1)}`)
     .join(' ');
 
   const stochKPath = visibleIndicators
-    .map((ind, idx) => `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.stochK, 0, 100).toFixed(1)}`)
+    .map((ind, idx) => `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.stochK, rsiMin, rsiMax).toFixed(1)}`)
     .join(' ');
 
   const stochDPath = visibleIndicators
-    .map((ind, idx) => `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.stochD, 0, 100).toFixed(1)}`)
+    .map((ind, idx) => `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.stochD, rsiMin, rsiMax).toFixed(1)}`)
     .join(' ');
 
   const macdLinePath = visibleIndicators
     .map(
       (ind, idx) =>
-        `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.macd, -macdAbsMax, macdAbsMax).toFixed(1)}`
+        `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.macd, macdMin, macdMax).toFixed(1)}`
     )
     .join(' ');
 
   const macdSignalPath = visibleIndicators
     .map(
       (ind, idx) =>
-        `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.macdSignal, -macdAbsMax, macdAbsMax).toFixed(1)}`
+        `${idx === 0 ? 'M' : 'L'} ${getX(idx).toFixed(1)} ${getOscY(ind.macdSignal, macdMin, macdMax).toFixed(1)}`
     )
     .join(' ');
 
@@ -571,10 +855,20 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
     (showSignals ? 1 : 0) +
     1;
 
-  return (
-    <div className="bg-[#11151D] border border-white/[0.08] rounded-xl flex flex-col relative">
-      {/* Верхняя панель: Выпадающее меню криптовалюты, Таймфреймы, мобильные Биржи и Индикаторы */}
-      <div className="px-3 sm:px-4 py-2.5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-[#0E1219] rounded-t-xl relative z-30">
+  const chartContent = (
+    <div
+      className={
+        isFullscreen
+          ? 'fixed inset-0 z-[200] bg-[#11151D] flex flex-col overflow-hidden'
+          : 'bg-[#11151D] border border-white/[0.08] rounded-xl flex flex-col relative'
+      }
+    >
+      {/* Верхняя панель: актив, таймфреймы (только на весь экран), кнопка На весь экран / Индикаторы */}
+      <div
+        className={`px-3 sm:px-4 py-2.5 border-b border-white/[0.08] flex flex-wrap items-center justify-between gap-2 bg-[#0E1219] relative z-40 ${
+          isFullscreen ? '' : 'rounded-t-xl'
+        }`}
+      >
         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 min-w-0 max-w-full">
           {/* Выпадающее меню выбора актива по клику */}
           <div className="relative">
@@ -591,7 +885,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             </button>
 
             {isCryptoMenuOpen && (
-              <div className="absolute left-0 mt-1.5 w-64 max-h-[360px] overflow-y-auto bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-50 space-y-0.5">
+              <div className="absolute left-0 mt-1.5 w-64 max-h-[360px] overflow-y-auto bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-1.5 z-[220] space-y-0.5">
                 <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
                   Криптовалюты · Binance
                 </div>
@@ -646,23 +940,29 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
           </div>
 
-          {/* Таймфреймы */}
-          <div className="flex items-center gap-0.5 bg-[#0B0E14] border border-white/[0.07] rounded-lg p-1 overflow-x-auto no-scrollbar max-w-full">
-            {TIMEFRAMES.map((tf) => (
-              <button
-                key={tf.id}
-                type="button"
-                onClick={() => onTimeframeChange(tf.id)}
-                className={`px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  timeframe === tf.id
-                    ? 'bg-[#222936] text-white font-semibold'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
-                }`}
-              >
-                {tf.label}
-              </button>
-            ))}
-          </div>
+          {/* На главном графике только 30м; в полноэкранном режиме — все таймфреймы */}
+          {isFullscreen ? (
+            <div className="flex items-center gap-0.5 bg-[#0B0E14] border border-white/[0.07] rounded-lg p-1 overflow-x-auto no-scrollbar max-w-full">
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf.id}
+                  type="button"
+                  onClick={() => onTimeframeChange(tf.id)}
+                  className={`px-2 sm:px-2.5 py-1 text-[11px] sm:text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    timeframe === tf.id
+                      ? 'bg-[#222936] text-white font-semibold'
+                      : 'text-slate-400 hover:text-slate-200 hover:bg-white/[0.04]'
+                  }`}
+                >
+                  {tf.label}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="px-2.5 py-1.5 text-[11px] sm:text-xs font-semibold rounded-lg bg-[#0B0E14] border border-white/[0.07] text-slate-200 whitespace-nowrap shrink-0">
+              30м
+            </span>
+          )}
 
           {/* Биржа выбранного актива (мобильная) */}
           <span className="sm:hidden px-2.5 py-1 text-[11px] font-medium text-amber-300 bg-[#0B0E14] border border-white/[0.07] rounded-lg whitespace-nowrap shrink-0">
@@ -670,27 +970,54 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
           </span>
         </div>
 
-        {/* Выпадающее меню «Индикаторы» */}
-        <div className="relative ml-auto">
-          <button
-            type="button"
-            onClick={() => {
-              setIsIndicatorsMenuOpen((prev) => !prev);
-              setIsCryptoMenuOpen(false);
-            }}
-            className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-              isIndicatorsMenuOpen
-                ? 'bg-[#222936] text-white border-sky-400/40'
-                : 'bg-[#171C26] border-white/[0.1] text-slate-200 hover:bg-[#1E2532]'
-            }`}
-          >
-            <Layers className="w-3.5 h-3.5 text-sky-400" />
-            <span>Индикаторы ({activeIndicatorsCount})</span>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
-          </button>
+        {/* Справа: на главном графике кнопка «На весь экран», в полноэкранном — «Индикаторы» + «Свернуть» */}
+        <div className="relative ml-auto flex items-center gap-2">
+          {!isFullscreen ? (
+            <button
+              type="button"
+              onClick={() => {
+                setIsCryptoMenuOpen(false);
+                setIsIndicatorsMenuOpen(false);
+                setIsFullscreen(true);
+              }}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium border bg-[#171C26] border-white/[0.1] text-slate-200 hover:bg-[#1E2532] hover:border-sky-400/40 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Maximize2 className="w-3.5 h-3.5 text-sky-400" />
+              <span>На весь экран</span>
+            </button>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsIndicatorsMenuOpen((prev) => !prev);
+                  setIsCryptoMenuOpen(false);
+                }}
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium border flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                  isIndicatorsMenuOpen
+                    ? 'bg-[#222936] text-white border-sky-400/40'
+                    : 'bg-[#171C26] border-white/[0.1] text-slate-200 hover:bg-[#1E2532]'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 text-sky-400" />
+                <span>Индикаторы ({activeIndicatorsCount})</span>
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+              </button>
 
-          {isIndicatorsMenuOpen && (
-            <div className="absolute right-0 top-full mt-1.5 w-[min(21rem,calc(100vw-2rem))] bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-3 z-50 space-y-2 max-h-[440px] overflow-y-auto">
+              <button
+                type="button"
+                onClick={() => exitFullscreenRef.current()}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium border bg-[#171C26] border-white/[0.1] text-slate-200 hover:bg-[#1E2532] hover:border-white/25 flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+                title="Свернуть график (Esc)"
+              >
+                <Minimize2 className="w-3.5 h-3.5 text-slate-300" />
+                <span className="hidden sm:inline">Свернуть</span>
+              </button>
+            </>
+          )}
+
+          {isFullscreen && isIndicatorsMenuOpen && (
+            <div className="absolute right-0 top-full mt-1.5 w-[min(21rem,calc(100vw-2rem))] bg-[#161B24] text-slate-200 rounded-xl shadow-2xl border border-white/[0.12] p-3 z-[220] space-y-2 max-h-[75vh] overflow-y-auto">
               <div className="flex items-center justify-between border-b border-white/[0.08] pb-2">
                 <span className="text-xs font-semibold text-white">
                   Индикаторы и слои
@@ -1664,10 +1991,10 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         </div>
       </div>
 
-      {/* Информационная строка свечи и индикаторов (детали показываются только при наведении на график) */}
+      {/* Информационная панель свечи и индикаторов (фиксированная высота на 2 строки — видны все значения и график не дёргается) */}
       <div className="border-b border-white/[0.06] bg-[#0B0E14]">
-        <div className="px-3 sm:px-4 py-2 min-h-[34px] flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-[11px] tabular-nums">
-          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0 font-mono">
+        <div className="px-3 sm:px-4 h-[62px] sm:h-[50px] py-1.5 flex items-center justify-between gap-x-3 text-[11px] leading-[1.35] tabular-nums overflow-hidden">
+          <div className="flex flex-wrap items-center content-start gap-x-2 gap-y-1 min-w-0 flex-1 h-full overflow-y-auto no-scrollbar font-mono">
             {hoverIndex !== null && hoverIndex < visibleCandles.length && hoveredCandle && hoveredInd ? (
               <>
                 <span className="text-white font-semibold font-sans">
@@ -1695,7 +2022,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                     {formatCryptoPrice(hoveredCandle.high, symbol)}
                   </span>
                 </span>
-                {showBB && (
+                {effectiveShowBB && (
                   <>
                     <span className="text-slate-600">·</span>
                     <span className="text-sky-400">
@@ -1727,7 +2054,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                     </span>
                   )}
                 </span>
-                {showKeaAlpha && hoveredKeaBar && (
+                {effectiveShowKeaAlpha && hoveredKeaBar && (
                   <>
                     <span className="text-slate-600">·</span>
                     <span className="text-fuchsia-300">
@@ -1755,7 +2082,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                     </span>
                   </>
                 )}
-                {showSuperTrend && hoveredStBar && (
+                {effectiveShowSuperTrend && hoveredStBar && (
                   <>
                     <span className="text-slate-600">·</span>
                     <span
@@ -1831,19 +2158,19 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
           {/* Легенда линий и кнопка подсказки */}
           <div className="flex items-center gap-2.5 text-[10px] font-sans text-slate-400 shrink-0 ml-auto">
             <div className="hidden md:flex items-center gap-3">
-              {showBB && (
+              {effectiveShowBB && (
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-[2px] bg-sky-400 inline-block" />
                   Канал BB
                 </span>
               )}
-              {showBjBot && (
+              {effectiveShowBjBot && (
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-[2px] bg-blue-400 inline-block" />
                   Bj MA
                 </span>
               )}
-              {showKeaAlpha && (
+              {effectiveShowKeaAlpha && (
                 <>
                   <span className="flex items-center gap-1">
                     <span className="w-2.5 h-[2px] bg-fuchsia-400 inline-block" />
@@ -1855,7 +2182,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                   </span>
                 </>
               )}
-              {showSuperTrend && (
+              {effectiveShowSuperTrend && (
                 <span className="flex items-center gap-1">
                   <span className="w-2.5 h-[2px] bg-orange-400 inline-block" />
                   SuperTrend
@@ -1879,7 +2206,11 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         </div>
 
         {showLegendHelp && (
-          <div className="px-3 sm:px-4 py-2.5 bg-[#0E1219] border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5 text-[11px] leading-snug text-slate-300">
+          <div
+            className={`px-3 sm:px-4 py-2.5 bg-[#0E1219] border-t border-white/[0.06] grid grid-cols-1 sm:grid-cols-2 ${
+              isFullscreen ? 'lg:grid-cols-5' : 'lg:grid-cols-3'
+            } gap-2.5 text-[11px] leading-snug text-slate-300`}
+          >
             <div>
               <span className="font-semibold text-white">Цена и Мин–Макс</span>
               <p className="text-slate-400 mt-0.5">
@@ -1899,24 +2230,28 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 {strategyConfig.rsiOverbought} — вероятен откат вниз.
               </p>
             </div>
-            <div>
-              <span className="font-semibold text-fuchsia-300">Тренд (ER, 0.00–1.00)</span>
-              <p className="text-slate-400 mt-0.5">
-                Направленность рынка: до {keaConfig.erRevertThreshold.toFixed(2)} — боковик (флэт), от{' '}
-                {keaConfig.erImpulseThreshold.toFixed(2)} — чистый трендовый импульс.
-              </p>
-            </div>
-            <div>
-              <span className="font-semibold text-amber-300">Откл. VWAP (Z-оценка)</span>
-              <p className="text-slate-400 mt-0.5">
-                Насколько сильно (в σ) цена оторвалась от справедливой 24ч средней цены по объёму.
-              </p>
-            </div>
+            {isFullscreen && (
+              <>
+                <div>
+                  <span className="font-semibold text-fuchsia-300">Тренд (ER, 0.00–1.00)</span>
+                  <p className="text-slate-400 mt-0.5">
+                    Направленность рынка: до {keaConfig.erRevertThreshold.toFixed(2)} — боковик (флэт), от{' '}
+                    {keaConfig.erImpulseThreshold.toFixed(2)} — чистый трендовый импульс.
+                  </p>
+                </div>
+                <div>
+                  <span className="font-semibold text-amber-300">Откл. VWAP (Z-оценка)</span>
+                  <p className="text-slate-400 mt-0.5">
+                    Насколько сильно (в σ) цена оторвалась от справедливой 24ч средней цены по объёму.
+                  </p>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>
 
-      {/* Интерактивный холст графика (строго по размеру SVG без пустой зоны снизу) */}
+      {/* Интерактивный холст графика */}
       <div
         ref={svgContainerRef}
         onMouseDown={handleMouseDown}
@@ -1925,19 +2260,26 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         onMouseLeave={() => {
           setHoverIndex(null);
           setIsHoveringPriceAxis(false);
+          setIsHoveringSubAxis(false);
+          setIsHoveringSplitter(false);
         }}
         onTouchStart={handleTouchStart}
         onTouchMove={handleTouchMove}
         onTouchEnd={stopDragging}
-        className={`relative w-full select-none bg-[#0B0E14] overflow-hidden touch-pan-y ${
-          isHoveringPriceAxis
+        className={`relative w-full select-none bg-[#0B0E14] overflow-hidden ${
+          isFullscreen ? 'flex-1 min-h-0 touch-none' : 'touch-pan-y'
+        } ${
+          isHoveringSplitter
+            ? 'cursor-row-resize'
+            : isHoveringPriceAxis || isHoveringSubAxis
             ? 'cursor-ns-resize'
             : 'cursor-grab active:cursor-grabbing'
         }`}
       >
         <svg
           viewBox={`0 0 ${width} ${totalHeight}`}
-          className="block w-full h-auto"
+          className={isFullscreen ? 'block w-full h-full' : 'block w-full h-auto'}
+          preserveAspectRatio={isFullscreen ? 'none' : undefined}
         >
           <defs>
             <linearGradient id="bbFillSubtle" x1="0" y1="0" x2="0" y2="1">
@@ -1948,6 +2290,9 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             <clipPath id="mainPlotClip">
               <rect x={padLeft} y={padTop} width={plotWidth} height={plotHeight} />
             </clipPath>
+            <clipPath id="subPlotClip">
+              <rect x={padLeft} y={subTop} width={plotWidth} height={subPlotHeight} />
+            </clipPath>
           </defs>
 
           {/* Подсветка интерактивной зоны шкалы цен справа */}
@@ -1957,6 +2302,14 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             width={padRight}
             height={plotHeight}
             fill={isHoveringPriceAxis ? 'rgba(56, 189, 248, 0.08)' : 'transparent'}
+          />
+          {/* Подсветка интерактивной зоны шкалы осциллятора справа */}
+          <rect
+            x={width - padRight}
+            y={subTop}
+            width={padRight}
+            height={subPlotHeight}
+            fill={isHoveringSubAxis ? 'rgba(56, 189, 248, 0.08)' : 'transparent'}
           />
 
           {/* Горизонтальная сетка цен */}
@@ -1989,7 +2342,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
           {/* Основная область графика внутри ClipPath */}
           <g clipPath="url(#mainPlotClip)">
             {/* Гистограмма объемов */}
-            {showVolume &&
+            {effectiveShowVolume &&
               visibleCandles.map((c, idx) => {
                 const x = getX(idx);
                 const volH =
@@ -2010,7 +2363,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
               })}
 
             {/* Полосы Боллинджера */}
-            {showBB && bbAreaPath && (
+            {effectiveShowBB && bbAreaPath && (
               <g>
                 <path d={bbAreaPath} fill="url(#bbFillSubtle)" />
                 <path
@@ -2039,7 +2392,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
 
             {/* Индикатор Bj Bot (3Commas Bot) */}
-            {showBjBot && visibleBjBars.length > 0 && (
+            {effectiveShowBjBot && visibleBjBars.length > 0 && (
               <g>
                 {visibleBjBars.map((bar, idx) => {
                   const prevBar = idx > 0 ? visibleBjBars[idx - 1] : null;
@@ -2098,7 +2451,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
 
             {/* Стратегия №3: KEA-30m (Калман + 24h Rolling VWAP + активные SL/TP) */}
-            {showKeaAlpha && visibleKeaBars.length > 1 && (
+            {effectiveShowKeaAlpha && visibleKeaBars.length > 1 && (
               <g>
                 <path
                   d={buildLinePath(
@@ -2154,7 +2507,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
 
             {/* Стратегия №4: SuperTrend (ATR + Highlighting) */}
-            {showSuperTrend && visibleSupertrendBars.length > 0 && (
+            {effectiveShowSuperTrend && visibleSupertrendBars.length > 0 && (
               <g>
                 {visibleSupertrendBars.map((bar, idx) => {
                   const prevBar = idx > 0 ? visibleSupertrendBars[idx - 1] : null;
@@ -2208,7 +2561,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
 
             {/* Быстрые EMA 9 и EMA 21 */}
-            {showEmaFast && (
+            {effectiveShowEmaFast && (
               <g>
                 <path
                   d={buildLinePath(ema9Points)}
@@ -2226,7 +2579,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             )}
 
             {/* Медленные EMA 50 и EMA 200 */}
-            {showEmaSlow && (
+            {effectiveShowEmaSlow && (
               <g>
                 <path
                   d={buildLinePath(ema50Points)}
@@ -2247,7 +2600,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             {visibleCandles.map((c, idx) => {
               const x = getX(idx);
               const stBar =
-                showSuperTrend && supertrendConfig.barColoring
+                effectiveShowSuperTrend && supertrendConfig.barColoring
                   ? visibleSupertrendBars[idx]
                   : undefined;
               const isBull = stBar ? stBar.trend === 1 : c.close >= c.open;
@@ -2282,7 +2635,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             })}
 
             {/* Вертикальные направляющие сигналов внутри клиппинга */}
-            {showSignals &&
+            {effectiveShowSignals &&
               visibleCandles.map((c, idx) => {
                 const candleSignals = signalMap.get(c.timestamp);
                 if (!candleSignals || candleSignals.length === 0) return null;
@@ -2321,7 +2674,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
           </g>
 
           {/* Метки сигналов вне жесткого клиппинга (с безопасным прижатием к границам, чтобы BUY/SELL/KEA не обрезались у хаев и лоев) */}
-          {showSignals &&
+          {effectiveShowSignals &&
             visibleCandles.map((c, idx) => {
               const candleSignals = signalMap.get(c.timestamp);
               if (!candleSignals || candleSignals.length === 0) return null;
@@ -2601,55 +2954,63 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             </g>
           )}
 
-          {/* Разделитель основного графика и нижней панели осциллятора */}
-          <line
-            x1={padLeft}
-            y1={mainHeight}
-            x2={width - padRight}
-            y2={mainHeight}
-            stroke="#1E2532"
-            strokeWidth="1"
-          />
+          {/* Перетаскиваемая граница (разделитель) между основным графиком и нижней панелью осциллятора */}
+          <g>
+            <line
+              x1={padLeft}
+              y1={mainHeight}
+              x2={width - padRight}
+              y2={mainHeight}
+              stroke={isHoveringSplitter ? '#38BDF8' : '#1E2532'}
+              strokeWidth={isHoveringSplitter ? '2' : '1.25'}
+            />
+            <rect
+              x={padLeft + plotWidth / 2 - 20}
+              y={mainHeight - 2}
+              width={40}
+              height={4}
+              rx="2"
+              fill={isHoveringSplitter ? '#38BDF8' : '#334155'}
+            />
+            <rect
+              x={padLeft}
+              y={mainHeight - 8}
+              width={plotWidth}
+              height={16}
+              fill="transparent"
+            />
+          </g>
 
           {/* Нижняя панель осциллятора */}
-          {subChart === 'rsi' && (
+          {effectiveSubChart === 'rsi' && (
             <g>
-              <text
-                x={padLeft + 6}
-                y={subTop + 10}
-                fill="#64748B"
-                fontSize="10.5"
-                fontFamily="JetBrains Mono, monospace"
-              >
-                RSI ({strategyConfig.rsiPeriod})
-              </text>
+              <g clipPath="url(#subPlotClip)">
+                <rect
+                  x={padLeft}
+                  y={getOscY(100)}
+                  width={plotWidth}
+                  height={Math.max(0, getOscY(strategyConfig.rsiOverbought) - getOscY(100))}
+                  fill="#F43F5E"
+                  fillOpacity="0.06"
+                />
+                <rect
+                  x={padLeft}
+                  y={getOscY(strategyConfig.rsiOversold)}
+                  width={plotWidth}
+                  height={Math.max(0, getOscY(0) - getOscY(strategyConfig.rsiOversold))}
+                  fill="#38BDF8"
+                  fillOpacity="0.06"
+                />
 
-              <rect
-                x={padLeft}
-                y={getOscY(100)}
-                width={plotWidth}
-                height={getOscY(strategyConfig.rsiOverbought) - getOscY(100)}
-                fill="#F43F5E"
-                fillOpacity="0.06"
-              />
-              <rect
-                x={padLeft}
-                y={getOscY(strategyConfig.rsiOversold)}
-                width={plotWidth}
-                height={getOscY(0) - getOscY(strategyConfig.rsiOversold)}
-                fill="#38BDF8"
-                fillOpacity="0.06"
-              />
-
-              {[
-                { level: strategyConfig.rsiOverbought, color: '#F43F5E' },
-                { level: 50, color: '#334155' },
-                { level: strategyConfig.rsiOversold, color: '#38BDF8' },
-              ].map((item) => {
-                const ry = getOscY(item.level);
-                return (
-                  <g key={`rsi-${item.level}`}>
+                {[
+                  { level: strategyConfig.rsiOverbought, color: '#F43F5E' },
+                  { level: 50, color: '#334155' },
+                  { level: strategyConfig.rsiOversold, color: '#38BDF8' },
+                ].map((item) => {
+                  const ry = getOscY(item.level);
+                  return (
                     <line
+                      key={`rsi-line-${item.level}`}
                       x1={padLeft}
                       y1={ry}
                       x2={width - padRight}
@@ -2659,74 +3020,61 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                       strokeWidth="1"
                       strokeOpacity="0.65"
                     />
-                    <text
-                      x={width - padRight + 8}
-                      y={ry + 3}
-                      fill={item.color}
-                      fontSize="10"
-                      fontFamily="JetBrains Mono, monospace"
-                    >
-                      {item.level}
-                    </text>
-                  </g>
-                );
-              })}
-
-              <path d={rsiPath} fill="none" stroke="#38BDF8" strokeWidth="1.65" />
-
-              {showSignals &&
-                visibleCandles.map((c, idx) => {
-                  const candleSignals = signalMap.get(c.timestamp);
-                  if (!candleSignals || candleSignals.length === 0) return null;
-                  const ind = visibleIndicators[idx];
-                  const baseX = getX(idx);
-                  const baseY = getOscY(ind.rsi);
-
-                  return candleSignals.map((sig, sIdx) => {
-                    const offsetX =
-                      candleSignals.length > 1
-                        ? (sIdx - (candleSignals.length - 1) / 2) * 5
-                        : 0;
-                    const dotColor =
-                      sig.type === 'OVERSOLD_BUY'
-                        ? '#38BDF8'
-                        : sig.type === 'OVERBOUGHT_SELL'
-                        ? '#F43F5E'
-                        : sig.type === 'LONG'
-                        ? '#3B82F6'
-                        : sig.type === 'SHORT'
-                        ? '#F59E0B'
-                        : sig.type === 'L EXIT'
-                        ? '#8B5CF6'
-                        : sig.type === 'KEA LONG'
-                        ? '#D946EF'
-                        : sig.type === 'KEA SHORT'
-                        ? '#EC4899'
-                        : sig.type === 'KEA EXIT'
-                        ? '#EAB308'
-                        : sig.type === 'ST LONG'
-                        ? '#10B981'
-                        : sig.type === 'ST SHORT'
-                        ? '#E2E8F0'
-                        : '#14B8A6';
-                    return (
-                      <circle
-                        key={`rsi-dot-${c.timestamp}-${sig.id}`}
-                        cx={baseX + offsetX}
-                        cy={baseY}
-                        r="3.8"
-                        fill={dotColor}
-                        stroke="#0B0E14"
-                        strokeWidth="1.4"
-                      />
-                    );
-                  });
+                  );
                 })}
-            </g>
-          )}
 
-          {subChart === 'macd' && (
-            <g>
+                <path d={rsiPath} fill="none" stroke="#38BDF8" strokeWidth="1.65" />
+
+                {effectiveShowSignals &&
+                  visibleCandles.map((c, idx) => {
+                    const candleSignals = signalMap.get(c.timestamp);
+                    if (!candleSignals || candleSignals.length === 0) return null;
+                    const ind = visibleIndicators[idx];
+                    const baseX = getX(idx);
+                    const baseY = getOscY(ind.rsi);
+
+                    return candleSignals.map((sig, sIdx) => {
+                      const offsetX =
+                        candleSignals.length > 1
+                          ? (sIdx - (candleSignals.length - 1) / 2) * 5
+                          : 0;
+                      const dotColor =
+                        sig.type === 'OVERSOLD_BUY'
+                          ? '#38BDF8'
+                          : sig.type === 'OVERBOUGHT_SELL'
+                          ? '#F43F5E'
+                          : sig.type === 'LONG'
+                          ? '#3B82F6'
+                          : sig.type === 'SHORT'
+                          ? '#F59E0B'
+                          : sig.type === 'L EXIT'
+                          ? '#8B5CF6'
+                          : sig.type === 'KEA LONG'
+                          ? '#D946EF'
+                          : sig.type === 'KEA SHORT'
+                          ? '#EC4899'
+                          : sig.type === 'KEA EXIT'
+                          ? '#EAB308'
+                          : sig.type === 'ST LONG'
+                          ? '#10B981'
+                          : sig.type === 'ST SHORT'
+                          ? '#E2E8F0'
+                          : '#14B8A6';
+                      return (
+                        <circle
+                          key={`rsi-dot-${c.timestamp}-${sig.id}`}
+                          cx={baseX + offsetX}
+                          cy={baseY}
+                          r="3.8"
+                          fill={dotColor}
+                          stroke="#0B0E14"
+                          strokeWidth="1.4"
+                        />
+                      );
+                    });
+                  })}
+              </g>
+
               <text
                 x={padLeft + 6}
                 y={subTop + 10}
@@ -2734,44 +3082,74 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 fontSize="10.5"
                 fontFamily="JetBrains Mono, monospace"
               >
-                MACD (12, 26, 9)
+                RSI ({strategyConfig.rsiPeriod}){isSubLogScale ? ' · LOG' : ''}
               </text>
 
-              <line
-                x1={padLeft}
-                y1={getOscY(0, -macdAbsMax, macdAbsMax)}
-                x2={width - padRight}
-                y2={getOscY(0, -macdAbsMax, macdAbsMax)}
-                stroke="#1E2532"
-                strokeWidth="1"
-              />
-
-              {visibleIndicators.map((ind, idx) => {
-                const zeroY = getOscY(0, -macdAbsMax, macdAbsMax);
-                const valY = getOscY(ind.macdHist, -macdAbsMax, macdAbsMax);
-                const barTop = Math.min(zeroY, valY);
-                const barH = Math.max(1, Math.abs(valY - zeroY));
-                const isPos = ind.macdHist >= 0;
+              {[
+                { level: strategyConfig.rsiOverbought, color: '#F43F5E' },
+                { level: 50, color: '#475569' },
+                { level: strategyConfig.rsiOversold, color: '#38BDF8' },
+              ].map((item) => {
+                const ry = getOscY(item.level);
+                if (ry < subTop - 2 || ry > subTop + subPlotHeight + 2) return null;
                 return (
-                  <rect
-                    key={`macd-h-${idx}`}
-                    x={getX(idx) - candleWidth / 2}
-                    y={barTop}
-                    width={candleWidth}
-                    height={barH}
-                    fill={isPos ? '#10B981' : '#F43F5E'}
-                    fillOpacity="0.45"
-                  />
+                  <text
+                    key={`rsi-lbl-${item.level}`}
+                    x={width - padRight + 8}
+                    y={ry + 3}
+                    fill={isHoveringSubAxis ? '#38BDF8' : item.color}
+                    fontSize="10"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {item.level}
+                  </text>
                 );
               })}
-
-              <path d={macdLinePath} fill="none" stroke="#38BDF8" strokeWidth="1.6" />
-              <path d={macdSignalPath} fill="none" stroke="#F59E0B" strokeWidth="1.4" />
             </g>
           )}
 
-          {subChart === 'stoch' && (
+          {effectiveSubChart === 'macd' && (
             <g>
+              <g clipPath="url(#subPlotClip)">
+                {[macdSpanHalf * 0.65, 0, -macdSpanHalf * 0.65].map((tickVal, idx) => {
+                  const ry = getOscY(tickVal, macdMin, macdMax);
+                  return (
+                    <line
+                      key={`macd-grid-${idx}`}
+                      x1={padLeft}
+                      y1={ry}
+                      x2={width - padRight}
+                      y2={ry}
+                      stroke={tickVal === 0 ? '#1E2532' : '#171D28'}
+                      strokeDasharray={tickVal === 0 ? undefined : '2 3'}
+                      strokeWidth="1"
+                    />
+                  );
+                })}
+
+                {visibleIndicators.map((ind, idx) => {
+                  const zeroY = getOscY(0, macdMin, macdMax);
+                  const valY = getOscY(ind.macdHist, macdMin, macdMax);
+                  const barTop = Math.min(zeroY, valY);
+                  const barH = Math.max(1, Math.abs(valY - zeroY));
+                  const isPos = ind.macdHist >= 0;
+                  return (
+                    <rect
+                      key={`macd-h-${idx}`}
+                      x={getX(idx) - candleWidth / 2}
+                      y={barTop}
+                      width={candleWidth}
+                      height={barH}
+                      fill={isPos ? '#10B981' : '#F43F5E'}
+                      fillOpacity="0.45"
+                    />
+                  );
+                })}
+
+                <path d={macdLinePath} fill="none" stroke="#38BDF8" strokeWidth="1.6" />
+                <path d={macdSignalPath} fill="none" stroke="#F59E0B" strokeWidth="1.4" />
+              </g>
+
               <text
                 x={padLeft + 6}
                 y={subTop + 10}
@@ -2779,42 +3157,86 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 fontSize="10.5"
                 fontFamily="JetBrains Mono, monospace"
               >
-                Stochastic (14, 3)
+                MACD (12, 26, 9){isSubLogScale ? ' · LOG' : ''}
+              </text>
+
+              {[macdSpanHalf * 0.65, 0, -macdSpanHalf * 0.65].map((tickVal, idx) => {
+                const ry = getOscY(tickVal, macdMin, macdMax);
+                if (ry < subTop - 2 || ry > subTop + subPlotHeight + 2) return null;
+                return (
+                  <text
+                    key={`macd-lbl-${idx}`}
+                    x={width - padRight + 8}
+                    y={ry + 3}
+                    fill={isHoveringSubAxis ? '#38BDF8' : tickVal === 0 ? '#94A3B8' : '#64748B'}
+                    fontSize="9.5"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {formatMacdTick(tickVal)}
+                  </text>
+                );
+              })}
+            </g>
+          )}
+
+          {effectiveSubChart === 'stoch' && (
+            <g>
+              <g clipPath="url(#subPlotClip)">
+                {[
+                  { level: 80, color: '#F43F5E' },
+                  { level: 50, color: '#334155' },
+                  { level: 20, color: '#38BDF8' },
+                ].map((item) => {
+                  const ry = getOscY(item.level, rsiMin, rsiMax);
+                  return (
+                    <line
+                      key={`stoch-line-${item.level}`}
+                      x1={padLeft}
+                      y1={ry}
+                      x2={width - padRight}
+                      y2={ry}
+                      stroke={item.color}
+                      strokeDasharray="3 3"
+                      strokeWidth="1"
+                      strokeOpacity="0.65"
+                    />
+                  );
+                })}
+
+                <path d={stochKPath} fill="none" stroke="#38BDF8" strokeWidth="1.6" />
+                <path d={stochDPath} fill="none" stroke="#F59E0B" strokeWidth="1.3" />
+              </g>
+
+              <text
+                x={padLeft + 6}
+                y={subTop + 10}
+                fill="#64748B"
+                fontSize="10.5"
+                fontFamily="JetBrains Mono, monospace"
+              >
+                Stochastic (14, 3){isSubLogScale ? ' · LOG' : ''}
               </text>
 
               {[
                 { level: 80, color: '#F43F5E' },
-                { level: 50, color: '#334155' },
+                { level: 50, color: '#475569' },
                 { level: 20, color: '#38BDF8' },
               ].map((item) => {
-                const ry = getOscY(item.level, 0, 100);
+                const ry = getOscY(item.level, rsiMin, rsiMax);
+                if (ry < subTop - 2 || ry > subTop + subPlotHeight + 2) return null;
                 return (
-                  <g key={`stoch-${item.level}`}>
-                    <line
-                      x1={padLeft}
-                      y1={ry}
-                      x2={width - padRight}
-                      y2={ry}
-                      stroke={item.color}
-                      strokeDasharray="3 3"
-                      strokeWidth="1"
-                      strokeOpacity="0.65"
-                    />
-                    <text
-                      x={width - padRight + 8}
-                      y={ry + 3}
-                      fill={item.color}
-                      fontSize="10"
-                      fontFamily="JetBrains Mono, monospace"
-                    >
-                      {item.level}
-                    </text>
-                  </g>
+                  <text
+                    key={`stoch-lbl-${item.level}`}
+                    x={width - padRight + 8}
+                    y={ry + 3}
+                    fill={isHoveringSubAxis ? '#38BDF8' : item.color}
+                    fontSize="10"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {item.level}
+                  </text>
                 );
               })}
-
-              <path d={stochKPath} fill="none" stroke="#38BDF8" strokeWidth="1.6" />
-              <path d={stochDPath} fill="none" stroke="#F59E0B" strokeWidth="1.3" />
             </g>
           )}
 
@@ -2843,8 +3265,12 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
         </svg>
       </div>
 
-      {/* НИЖНЯЯ ПАНЕЛЬ ПОД ГРАФИКОМ: часы, переключатель осциллятора и масштаб */}
-      <div className="px-3 sm:px-4 py-2 border-t border-white/[0.08] bg-[#0E1219] rounded-b-xl flex flex-wrap items-center justify-between gap-2">
+      {/* НИЖНЯЯ ПАНЕЛЬ ПОД ГРАФИКОМ: часы, переключатель осциллятора (в полноэкранном режиме) и масштаб */}
+      <div
+        className={`px-3 sm:px-4 py-2 border-t border-white/[0.08] bg-[#0E1219] flex flex-wrap items-center justify-between gap-2 ${
+          isFullscreen ? '' : 'rounded-b-xl'
+        }`}
+      >
         <div className="flex items-center gap-2">
           <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-slate-300 bg-[#0B0E14] border border-white/[0.07] rounded-lg px-2.5 py-1.5">
             <Clock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
@@ -2865,30 +3291,94 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
             </span>
           </div>
 
-          {/* Быстрый 1-клик переключатель нижнего осциллятора */}
-          <div className="flex items-center gap-0.5 bg-[#0B0E14] border border-white/[0.07] rounded-lg p-0.5 text-[11px]">
-            {([
-              { id: 'rsi' as const, label: 'RSI' },
-              { id: 'macd' as const, label: 'MACD' },
-              { id: 'stoch' as const, label: 'Stoch' },
-            ]).map((osc) => (
-              <button
-                key={osc.id}
-                type="button"
-                onClick={() => setSubChart(osc.id)}
-                className={`px-2 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
-                  subChart === osc.id
-                    ? 'bg-[#222936] text-white'
-                    : 'text-slate-400 hover:text-slate-200'
-                }`}
-              >
-                {osc.label}
-              </button>
-            ))}
+          {/* Быстрый переключатель осцилляторов — только в полноэкранном режиме; на главном только RSI */}
+          {isFullscreen ? (
+            <div className="flex items-center gap-0.5 bg-[#0B0E14] border border-white/[0.07] rounded-lg p-0.5 text-[11px]">
+              {([
+                { id: 'rsi' as const, label: 'RSI' },
+                { id: 'macd' as const, label: 'MACD' },
+                { id: 'stoch' as const, label: 'Stoch' },
+              ]).map((osc) => (
+                <button
+                  key={osc.id}
+                  type="button"
+                  onClick={() => setSubChart(osc.id)}
+                  className={`px-2 py-1 rounded-md font-medium transition-colors whitespace-nowrap ${
+                    subChart === osc.id
+                      ? 'bg-[#222936] text-white'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {osc.label}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <span className="px-2.5 py-1.5 rounded-lg bg-[#0B0E14] border border-white/[0.07] text-[11px] font-medium text-sky-400">
+              RSI
+            </span>
+          )}
+
+          {/* Прямые кнопки масштаба нижней панели (без меню: +, -, А, Л) */}
+          <div className="flex items-center gap-0.5 bg-[#0B0E14] border border-white/[0.07] rounded-lg p-1">
+            <button
+              type="button"
+              onClick={() => {
+                setSubAutoScale(false);
+                setSubScaleStretch((prev) => Math.max(0.2, prev * 0.8));
+              }}
+              className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-white/[0.06] transition-colors"
+              title="Больше (растянуть шкалу RSI / MACD)"
+            >
+              <ZoomIn className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSubAutoScale(false);
+                setSubScaleStretch((prev) => Math.min(4.0, prev * 1.25));
+              }}
+              className="p-1 rounded-md text-slate-300 hover:text-white hover:bg-white/[0.06] transition-colors"
+              title="Меньше (сжать шкалу RSI / MACD)"
+            >
+              <ZoomOut className="w-3.5 h-3.5" />
+            </button>
+
+            <div className="w-px h-3.5 bg-white/[0.08] mx-0.5" />
+
+            <button
+              type="button"
+              onClick={() => {
+                setSubAutoScale(true);
+                setSubScaleStretch(1.0);
+                setSubVerticalPan(0.0);
+              }}
+              className={`w-6 h-6 rounded-md text-[11px] font-semibold font-mono transition-colors flex items-center justify-center border ${
+                subAutoScale
+                  ? 'bg-[#222936] text-sky-400 border-sky-400/35'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.05] border-transparent'
+              }`}
+              title="А — Автомасштаб RSI / MACD"
+            >
+              А
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setIsSubLogScale((prev) => !prev)}
+              className={`w-6 h-6 rounded-md text-[11px] font-semibold font-mono transition-colors flex items-center justify-center border ${
+                isSubLogScale
+                  ? 'bg-[#222936] text-sky-400 border-sky-400/35'
+                  : 'text-slate-400 hover:text-white hover:bg-white/[0.05] border-transparent'
+              }`}
+              title="Л — Логарифмическая шкала RSI / MACD"
+            >
+              Л
+            </button>
           </div>
         </div>
 
-        {/* Справа снизу: приближение/отдаление и кнопки А / Л */}
+        {/* Справа снизу: приближение/отдаление и кнопки А / Л основного графика */}
         <div className="flex items-center gap-1 bg-[#0B0E14] border border-white/[0.07] rounded-lg p-1 ml-auto">
           <button
             type="button"
@@ -2921,7 +3411,7 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 ? 'bg-[#222936] text-sky-400 border-sky-400/35'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.05] border-transparent'
             }`}
-            title="А — Автомасштаб"
+            title="А — Автомасштаб цены"
           >
             А
           </button>
@@ -2934,15 +3424,18 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
                 ? 'bg-[#222936] text-sky-400 border-sky-400/35'
                 : 'text-slate-400 hover:text-white hover:bg-white/[0.05] border-transparent'
             }`}
-            title="Л — Логарифмическая шкала"
+            title="Л — Логарифмическая шкала цены"
           >
             Л
           </button>
 
-          {(clampedPanOffset > 0 ||
+          {(clampedPanOffset !== 0 ||
             clampedVisibleCount !== 80 ||
             priceScaleStretch !== 1.0 ||
-            priceVerticalPan !== 0.0) && (
+            priceVerticalPan !== 0.0 ||
+            subScaleStretch !== 1.0 ||
+            subVerticalPan !== 0.0 ||
+            Math.abs(subChartRatio - 0.22) > 0.01) && (
             <button
               type="button"
               onClick={handleResetView}
@@ -2956,4 +3449,8 @@ export const InteractiveChart: React.FC<InteractiveChartProps> = ({
       </div>
     </div>
   );
+
+  return isFullscreen && typeof document !== 'undefined'
+    ? createPortal(chartContent, document.body)
+    : chartContent;
 };
