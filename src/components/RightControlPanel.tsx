@@ -714,6 +714,7 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
             config={dzengiConfig}
             currentSymbol={symbol}
             currentSpotPrice={spotPrice || latestCandle?.close || 0}
+            stats30mBySymbol={stats30mBySymbol}
             onUpdateConfig={onUpdateDzengiConfig}
             onRefreshStatus={onRefreshDzengiStatus}
             onFetchLeverageSettings={onFetchDzengiLeverage}
@@ -1854,17 +1855,22 @@ export const RightControlPanel: React.FC<RightControlPanelProps> = ({
               </div>
 
               <div className="pt-2 border-t border-white/[0.06] space-y-2.5">
-                <div className="flex items-center justify-between gap-3">
-                  <span className="text-xs font-medium text-slate-200">
-                    Авто-уведомления по всем {CRYPTO_ASSETS.length} активам
-                  </span>
-                  <ToggleSwitch
-                    checked={telegramConfig.autoNotify}
-                    onChange={(autoNotify) =>
-                      onUpdateTelegram({ ...telegramConfig, autoNotify })
-                    }
-                    ariaLabel="Включить авто-уведомления по всем активам"
-                  />
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-xs font-medium text-slate-200">
+                      Авто-уведомления по всем {CRYPTO_ASSETS.length} активам
+                    </span>
+                    <ToggleSwitch
+                      checked={telegramConfig.autoNotify}
+                      onChange={(autoNotify) =>
+                        onUpdateTelegram({ ...telegramConfig, autoNotify })
+                      }
+                      ariaLabel="Включить авто-уведомления по всем активам"
+                    />
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    Отправляются только сигналы связок с PF &gt; 1 (30м)
+                  </div>
                 </div>
 
                 <div className="flex items-center justify-between gap-3">

@@ -697,6 +697,18 @@ async function getCachedAll30mStats(): Promise<
   return payload.data;
 }
 
+function getPairStrategyPfFromStats(
+  statsMap: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>,
+  symbol: CryptoSymbol,
+  strategyId: StrategyId
+): number | null {
+  const st = statsMap[symbol]?.[strategyId];
+  if (!st || st.totalTrades <= 0 || !Number.isFinite(st.profitFactor)) {
+    return null;
+  }
+  return st.profitFactor;
+}
+
 function appendDzengiLog(log: DzengiTradeExecutionLog): void {
   dzengiExecutionLogs.unshift(log);
   if (dzengiExecutionLogs.length > 50) {
@@ -1213,6 +1225,9 @@ async function runServerMarketScan(): Promise<void> {
 
     const minScore = telegramConfig.minConfluenceScore ?? 1;
     const notifyBe = telegramConfig.notifyBreakeven ?? true;
+    const tgStats30m = canSendTg
+      ? await getCachedAll30mStats().catch(() => ({}))
+      : {};
 
     for (const asset of CRYPTO_ASSETS) {
       try {
@@ -1257,8 +1272,11 @@ async function runServerMarketScan(): Promise<void> {
             if (canAutoTrade) {
               await handleAutoTradeForClosedSignal(latestRsiSig, 'rsi_bb', lastC.close);
             }
+            const rsiPf = getPairStrategyPfFromStats(tgStats30m, asset.symbol, 'rsi_bb');
             if (
               canSendTg &&
+              rsiPf !== null &&
+              rsiPf > 1 &&
               (latestRsiSig.confluenceScore ?? 1) >= minScore &&
               !sentSet.has(latestRsiSig.id)
             ) {
@@ -1309,8 +1327,11 @@ async function runServerMarketScan(): Promise<void> {
               if (canAutoTrade) {
                 await handleAutoTradeForClosedSignal(latestBjSig, 'bj_bot', lastC.close);
               }
+              const bjPf = getPairStrategyPfFromStats(tgStats30m, asset.symbol, 'bj_bot');
               if (
                 canSendTg &&
+                bjPf !== null &&
+                bjPf > 1 &&
                 (latestBjSig.confluenceScore ?? 1) >= minScore &&
                 !sentSet.has(latestBjSig.id)
               ) {
@@ -1467,8 +1488,11 @@ async function runServerMarketScan(): Promise<void> {
             if (canAutoTrade) {
               await handleAutoTradeForClosedSignal(latestKeaSig, 'kea_alpha', lastC.close);
             }
+            const keaPf = getPairStrategyPfFromStats(tgStats30m, asset.symbol, 'kea_alpha');
             if (
               canSendTg &&
+              keaPf !== null &&
+              keaPf > 1 &&
               (latestKeaSig.confluenceScore ?? 1) >= minScore &&
               !sentSet.has(latestKeaSig.id)
             ) {
@@ -1516,8 +1540,11 @@ async function runServerMarketScan(): Promise<void> {
             if (canAutoTrade) {
               await handleAutoTradeForClosedSignal(latestStSig, 'supertrend', lastC.close);
             }
+            const stPf = getPairStrategyPfFromStats(tgStats30m, asset.symbol, 'supertrend');
             if (
               canSendTg &&
+              stPf !== null &&
+              stPf > 1 &&
               (latestStSig.confluenceScore ?? 1) >= minScore &&
               !sentSet.has(latestStSig.id)
             ) {
@@ -1909,10 +1936,43 @@ async function startServer() {
         return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
       }
       const uid = req.user?.uid;
-      botState.dzengiTradeConfig = sanitizeDzengiTradeConfig(
+      const prevRules = botState.dzengiTradeConfig.rules || [];
+      const nextConfig = sanitizeDzengiTradeConfig(
         req.body,
         botState.dzengiTradeConfig
       );
+
+      // Проверяем PF > 1 только для новых, изменённых или повторно включённых правил,
+      // чтобы не блокировать изменение общих настроек или отключение уже существующих правил
+      const rulesToValidate = nextConfig.rules.filter((rule) => {
+        const prev = prevRules.find(
+          (p) => p.symbol === rule.symbol && p.strategyId === rule.strategyId
+        );
+        if (!prev) return true;
+        if (!prev.enabled && rule.enabled) return true;
+        return (
+          prev.marketMode !== rule.marketMode ||
+          prev.leverage !== rule.leverage ||
+          prev.maxUsdPercent !== rule.maxUsdPercent ||
+          prev.attachSlTp !== rule.attachSlTp ||
+          prev.closeOnExitSignal !== rule.closeOnExitSignal
+        );
+      });
+
+      if (rulesToValidate.length > 0) {
+        const stats30m = await getCachedAll30mStats().catch(() => ({}));
+        for (const rule of rulesToValidate) {
+          const pf = getPairStrategyPfFromStats(stats30m, rule.symbol, rule.strategyId);
+          if (pf === null || pf <= 1) {
+            const pfText = pf !== null ? pf.toFixed(2) : 'нет сделок';
+            return res.status(400).json({
+              error: `Можно сохранять только правила с PF > 1 (${rule.symbol} · ${rule.strategyId}: сейчас ${pfText})`,
+            });
+          }
+        }
+      }
+
+      botState.dzengiTradeConfig = nextConfig;
 
       const payloadToSave = {
         exchange: botState.exchange,

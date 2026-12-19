@@ -611,6 +611,7 @@ export default function App() {
   };
 
   const handleUpdateDzengiConfig = async (cfg: DzengiAutoTradeConfig) => {
+    const prevConfig = dzengiConfig;
     setDzengiConfig(cfg);
     setDzengiFeedback(null);
     const token = idTokenRef.current;
@@ -628,10 +629,15 @@ export default function App() {
       const data = await res.json().catch(() => null);
       if (res.ok && data?.config) {
         setDzengiConfig(data.config);
-      } else if (data?.error) {
-        setDzengiFeedback({ type: 'error', message: data.error });
+      } else {
+        setDzengiConfig(prevConfig);
+        setDzengiFeedback({
+          type: 'error',
+          message: data?.error || 'Ошибка сохранения настроек Dzengi',
+        });
       }
     } catch {
+      setDzengiConfig(prevConfig);
       setDzengiFeedback({ type: 'error', message: 'Ошибка сохранения настроек Dzengi' });
     } finally {
       setDzengiSaving(false);
@@ -1294,6 +1300,10 @@ export default function App() {
 
     const minScore = telegramConfig.minConfluenceScore ?? 1;
     const notifyBe = telegramConfig.notifyBreakeven ?? true;
+    const hasPfAbove1 = (sym: CryptoSymbol, stratId: StrategyId): boolean => {
+      const st = stats30mBySymbol[sym]?.[stratId];
+      return Boolean(st && st.totalTrades > 0 && Number.isFinite(st.profitFactor) && st.profitFactor > 1);
+    };
 
     for (const asset of CRYPTO_ASSETS) {
       const cList = candlesBySymbol[asset.symbol];
@@ -1322,6 +1332,7 @@ export default function App() {
         const latestRsiSig = rsiSignals.find((s) => s.candleTimestamp === lastClosedC.timestamp);
         if (
           latestRsiSig &&
+          hasPfAbove1(asset.symbol, 'rsi_bb') &&
           (latestRsiSig.confluenceScore ?? 1) >= minScore &&
           !sentSignalIdsRef.current.has(latestRsiSig.id)
         ) {
@@ -1358,6 +1369,7 @@ export default function App() {
 
         if (
           latestBjSig &&
+          hasPfAbove1(asset.symbol, 'bj_bot') &&
           (latestBjSig.confluenceScore ?? 1) >= minScore &&
           !sentSignalIdsRef.current.has(latestBjSig.id)
         ) {
@@ -1438,6 +1450,7 @@ export default function App() {
         const latestKeaSig = keaData.signals.find((s) => s.candleTimestamp === lastClosedC.timestamp);
         if (
           latestKeaSig &&
+          hasPfAbove1(asset.symbol, 'kea_alpha') &&
           (latestKeaSig.confluenceScore ?? 1) >= minScore &&
           !sentSignalIdsRef.current.has(latestKeaSig.id)
         ) {
@@ -1473,6 +1486,7 @@ export default function App() {
         const latestStSig = stData.signals.find((s) => s.candleTimestamp === lastClosedC.timestamp);
         if (
           latestStSig &&
+          hasPfAbove1(asset.symbol, 'supertrend') &&
           (latestStSig.confluenceScore ?? 1) >= minScore &&
           !sentSignalIdsRef.current.has(latestStSig.id)
         ) {
@@ -1519,6 +1533,7 @@ export default function App() {
     exchange,
     trend4hTimelineBySymbol,
     trend4hLatestBySymbol,
+    stats30mBySymbol,
   ]);
 
   // Тестовая отправка сообщения в Telegram

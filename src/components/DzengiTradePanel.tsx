@@ -18,6 +18,7 @@ import {
   getDzengiTradableAssets,
   resolveDzengiOrderSymbol,
   StrategyId,
+  StrategyPairStats,
 } from '../types/crypto';
 import { RefreshCw, Plus, Trash2, XCircle, ShieldAlert, Play } from 'lucide-react';
 
@@ -35,6 +36,17 @@ interface DzengiTradePanelProps {
   config: DzengiAutoTradeConfig;
   currentSymbol: CryptoSymbol;
   currentSpotPrice: number;
+  stats30mBySymbol?: Partial<
+    Record<
+      CryptoSymbol,
+      {
+        rsi_bb: StrategyPairStats;
+        bj_bot: StrategyPairStats;
+        kea_alpha?: StrategyPairStats;
+        supertrend?: StrategyPairStats;
+      }
+    >
+  >;
   onUpdateConfig: (cfg: DzengiAutoTradeConfig) => Promise<void>;
   onRefreshStatus: () => Promise<void>;
   onFetchLeverageSettings: (
@@ -75,6 +87,7 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
   config,
   currentSymbol,
   currentSpotPrice,
+  stats30mBySymbol,
   onUpdateConfig,
   onRefreshStatus,
   onFetchLeverageSettings,
@@ -97,6 +110,21 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
   const [availableLeverages, setAvailableLeverages] = useState<number[]>([2, 5, 10, 20]);
   const [confirmLiveOpen, setConfirmLiveOpen] = useState<boolean>(false);
   const [busyActionId, setBusyActionId] = useState<string | null>(null);
+  const [ruleValidationError, setRuleValidationError] = useState<string | null>(null);
+
+  const getPairStrategyPf = (
+    sym: CryptoSymbol,
+    strategyId: StrategyId
+  ): { pf: number; totalTrades: number } | null => {
+    const st = stats30mBySymbol?.[sym]?.[strategyId];
+    if (!st || st.totalTrades <= 0 || !Number.isFinite(st.profitFactor)) {
+      return null;
+    }
+    return { pf: st.profitFactor, totalTrades: st.totalTrades };
+  };
+
+  const draftPfInfo = getPairStrategyPf(draftSymbol, draftStrategy);
+  const isDraftPfAllowed = draftPfInfo !== null && draftPfInfo.pf > 1;
 
   const draftAssetInfo = useMemo(() => getAssetInfo(draftSymbol), [draftSymbol]);
   const supportsLeverage = Boolean(draftAssetInfo.dzengiTradeLeverage);
@@ -156,6 +184,14 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
 
   const handleAddRule = async () => {
     if (!resolvedDraft) return;
+    if (!isDraftPfAllowed) {
+      const pfLabel = draftPfInfo ? draftPfInfo.pf.toFixed(2) : 'нет сделок';
+      setRuleValidationError(
+        `Нельзя сохранить правило: требуется PF > 1 (сейчас для ${draftAssetInfo.baseAsset} · ${STRATEGY_LABELS[draftStrategy].split(' ')[0]}: ${pfLabel}).`
+      );
+      return;
+    }
+    setRuleValidationError(null);
     const newRule: DzengiTradeRule = {
       id: `rule-${Date.now()}-${draftSymbol}-${draftStrategy}`,
       symbol: draftSymbol,
@@ -561,7 +597,10 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             <label className="block text-[10px] text-slate-400 mb-1">Токен / Инструмент</label>
             <select
               value={draftSymbol}
-              onChange={(e) => setDraftSymbol(e.target.value as CryptoSymbol)}
+              onChange={(e) => {
+                setDraftSymbol(e.target.value as CryptoSymbol);
+                setRuleValidationError(null);
+              }}
               className="w-full px-2.5 py-1.5 rounded-lg bg-[#141820] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-sky-400"
             >
               {tradableAssets.map((a) => (
@@ -576,13 +615,21 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             <label className="block text-[10px] text-slate-400 mb-1">Стратегия</label>
             <select
               value={draftStrategy}
-              onChange={(e) => setDraftStrategy(e.target.value as StrategyId)}
+              onChange={(e) => {
+                setDraftStrategy(e.target.value as StrategyId);
+                setRuleValidationError(null);
+              }}
               className="w-full px-2.5 py-1.5 rounded-lg bg-[#141820] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-sky-400"
             >
-              <option value="bj_bot">{STRATEGY_LABELS.bj_bot}</option>
-              <option value="kea_alpha">{STRATEGY_LABELS.kea_alpha}</option>
-              <option value="supertrend">{STRATEGY_LABELS.supertrend}</option>
-              <option value="rsi_bb">{STRATEGY_LABELS.rsi_bb}</option>
+              {(['bj_bot', 'kea_alpha', 'supertrend', 'rsi_bb'] as StrategyId[]).map((sid) => {
+                const info = getPairStrategyPf(draftSymbol, sid);
+                const pfText = info ? `PF ${info.pf.toFixed(2)}` : 'PF —';
+                return (
+                  <option key={sid} value={sid}>
+                    {STRATEGY_LABELS[sid]} ({pfText})
+                  </option>
+                );
+              })}
             </select>
           </div>
         </div>
@@ -715,14 +762,43 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
           </label>
         </div>
 
+        <div
+          className={`flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-[11px] border ${
+            isDraftPfAllowed
+              ? 'bg-emerald-500/10 border-emerald-500/25 text-emerald-300'
+              : 'bg-rose-500/10 border-rose-500/25 text-rose-300'
+          }`}
+        >
+          <span className="truncate">
+            {isDraftPfAllowed
+              ? `Допущено (PF > 1 · ${draftPfInfo!.totalTrades} сд.)`
+              : draftPfInfo
+              ? `Блок: нужен PF > 1 (сейчас ${draftPfInfo.totalTrades} сд.)`
+              : 'Блок: нет статистики 30м (нужен PF > 1)'}
+          </span>
+          <span className="font-mono tabular-nums font-semibold shrink-0">
+            PF {draftPfInfo ? draftPfInfo.pf.toFixed(2) : '—'}
+          </span>
+        </div>
+
+        {ruleValidationError && (
+          <div className="rounded-lg px-2.5 py-1.5 text-[11px] bg-rose-500/10 border border-rose-500/30 text-rose-300">
+            {ruleValidationError}
+          </div>
+        )}
+
         <button
           type="button"
           onClick={handleAddRule}
-          disabled={saving || !resolvedDraft}
-          className="w-full py-2 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+          disabled={saving || !resolvedDraft || !isDraftPfAllowed}
+          className="w-full py-2 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
         >
           <Plus className="w-3.5 h-3.5" />
-          <span>Сохранить правило ({draftAssetInfo.baseAsset} · {STRATEGY_LABELS[draftStrategy].split(' ')[0]})</span>
+          <span>
+            {isDraftPfAllowed
+              ? `Сохранить правило (${draftAssetInfo.baseAsset} · ${STRATEGY_LABELS[draftStrategy].split(' ')[0]})`
+              : `Только при PF > 1 (${draftAssetInfo.baseAsset})`}
+          </span>
         </button>
       </div>
 
@@ -758,6 +834,8 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
           {config.rules.map((rule) => {
             const resolved = resolveDzengiOrderSymbol(rule.symbol, rule.marketMode);
             const asset = getAssetInfo(rule.symbol);
+            const pfInfo = getPairStrategyPf(rule.symbol, rule.strategyId);
+            const pfOk = pfInfo !== null && pfInfo.pf > 1;
             return (
               <div key={rule.id} className="p-3 space-y-2">
                 <div className="flex items-start justify-between gap-2">
@@ -782,11 +860,29 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
                       <span className="font-mono tabular-nums text-emerald-300">
                         макс. {rule.maxUsdPercent}% USD
                       </span>
+                      <span className="text-slate-500">·</span>
+                      <span
+                        className={`font-mono tabular-nums font-semibold ${
+                          pfOk
+                            ? 'text-emerald-400'
+                            : pfInfo
+                            ? 'text-rose-400'
+                            : 'text-slate-400'
+                        }`}
+                        title={
+                          pfInfo
+                            ? `Profit Factor (30м) по ${pfInfo.totalTrades} сделкам`
+                            : 'Нет закрытых 30м сделок для расчёта Profit Factor'
+                        }
+                      >
+                        PF {pfInfo ? pfInfo.pf.toFixed(2) : '—'}
+                      </span>
                     </div>
                     <div className="text-[10px] text-slate-500 mt-0.5">
                       {resolved?.dzengiSymbol || rule.symbol}
                       {rule.attachSlTp ? ' · SL/TP' : ''}
                       {rule.closeOnExitSignal ? ' · Авто-закрытие' : ''}
+                      {!pfOk ? ' · PF ≤ 1' : ''}
                     </div>
                   </div>
 
@@ -868,6 +964,22 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
                           : 'RSI+BB'}
                       </span>
                     )}
+                    {pos.appSymbol && pos.strategyId && (() => {
+                      const posPf = getPairStrategyPf(pos.appSymbol, pos.strategyId);
+                      return (
+                        <span
+                          className={`text-[10px] font-mono tabular-nums font-semibold ${
+                            posPf && posPf.pf > 1
+                              ? 'text-emerald-400'
+                              : posPf
+                              ? 'text-rose-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          PF {posPf ? posPf.pf.toFixed(2) : '—'}
+                        </span>
+                      );
+                    })()}
                     <span className={pos.side === 'LONG' ? 'text-emerald-400' : 'text-rose-400'}>
                       {pos.side}
                     </span>
