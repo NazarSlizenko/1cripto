@@ -1012,6 +1012,8 @@ export async function processTelegramBotUpdate(
     ? statsProvider.getTelegramConfig()
     : { botToken: token, chatId: '', autoNotify: true, minConfluenceScore: 1, notifyBreakeven: true };
 
+  const allowedChatId = String(currentTgConfig.chatId || '').trim();
+
   // 1. Обработка нажатий на Inline-кнопки
   if (update.callback_query) {
     const cq = update.callback_query;
@@ -1019,13 +1021,14 @@ export async function processTelegramBotUpdate(
     const chatId = cq.message?.chat?.id;
     const messageId = cq.message?.message_id;
 
+    if (!chatId) return;
+    if (allowedChatId && String(chatId) !== allowedChatId) return;
+
     fetch(`https://api.telegram.org/bot${token}/answerCallbackQuery`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ callback_query_id: cq.id }),
     }).catch(() => {});
-
-    if (!chatId) return;
 
     if (data === 'stat_menu:coins') {
       const menuText = [
@@ -1314,6 +1317,7 @@ export async function processTelegramBotUpdate(
   // 2. Обработка текстовых команд и кнопок нижней панели 2×2
   if (update.message && update.message.chat?.id) {
     const chatId = update.message.chat.id;
+    if (allowedChatId && String(chatId) !== allowedChatId) return;
     const text = String(update.message.text || '').trim();
     const lower = text.toLowerCase();
 

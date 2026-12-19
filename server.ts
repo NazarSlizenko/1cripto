@@ -1659,12 +1659,40 @@ async function startServer() {
     });
   });
 
-  // Кэшированный срез старшего тренда 4h EMA 200 по всем 8 монетам (обновляется раз в 45 мин)
+  function isDzengiOwnerAllowed(req: AuthRequest): boolean {
+    const email = (req.user?.email || '').toLowerCase();
+    const uid = req.user?.uid || '';
+    const allowEnv = (process.env.DZENGI_ALLOWED_EMAIL || '').trim();
+    if (allowEnv.length > 0) {
+      const allowed = allowEnv
+        .split(',')
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean);
+      return Boolean(email && allowed.includes(email));
+    }
+    if (!ownerUidLock && uid) {
+      ownerUidLock = uid;
+    }
+    return Boolean(uid && ownerUidLock === uid);
+  }
+
+  const ALLOWED_TIMEFRAMES: ReadonlySet<string> = new Set([
+    '1m',
+    '5m',
+    '15m',
+    '30m',
+    '1h',
+    '4h',
+    '1d',
+  ]);
+
+  // Кэшированный срез старшего тренда 4h EMA 200 по всем активам (обновляется раз в 45 мин)
   app.get('/api/market/trend4h', async (req, res) => {
     try {
-      const ex = (typeof req.query.exchange === 'string'
-        ? req.query.exchange
-        : botState.exchange) as ExchangeId;
+      const ex: ExchangeId =
+        typeof req.query.exchange === 'string' && req.query.exchange === 'binance'
+          ? 'binance'
+          : botState.exchange;
       const entries = await Promise.all(
         CRYPTO_ASSETS.map(async (asset) => {
           const data = await getCached4hTrend(asset.symbol, ex);
@@ -1689,9 +1717,12 @@ async function startServer() {
     });
   });
 
-  // Получение состояния бота и настроек пользователя (из кэша памяти, без лишних запросов в Neon при поллинге)
+  // Получение состояния бота и настроек пользователя (только для владельца, чтобы не раскрывать Telegram token)
   app.get('/api/bot/state', requireAuth, async (req: AuthRequest, res) => {
     try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ к настройкам бота ограничен владельцем' });
+      }
       await hydrateStateFromDbOnce();
       const uid = req.user?.uid;
 
@@ -1754,53 +1785,52 @@ async function startServer() {
     }
   });
 
-  // Сохранение настроек стратегий и Telegram-бота (пишем в БД только при реальном изменении)
+  // Сохранение настроек стратегий и Telegram-бота (только для владельца, Dzengi-правила принимаются только через /api/dzengi/config)
   app.post('/api/bot/config', requireAuth, async (req: AuthRequest, res) => {
     try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ к изменению настроек бота ограничен владельцем' });
+      }
       const uid = req.user?.uid;
       const body = req.body || {};
       botState.exchange = 'binance';
-      if (body.timeframe) botState.timeframe = body.timeframe;
+      if (typeof body.timeframe === 'string' && ALLOWED_TIMEFRAMES.has(body.timeframe)) {
+        botState.timeframe = body.timeframe as TimeframeId;
+      }
       let statsConfigChanged = false;
-      if (body.strategyConfig) {
+      if (body.strategyConfig && typeof body.strategyConfig === 'object') {
         botState.strategyConfig = {
           ...botState.strategyConfig,
           ...body.strategyConfig,
         };
         statsConfigChanged = true;
       }
-      if (body.bjConfig) {
+      if (body.bjConfig && typeof body.bjConfig === 'object') {
         botState.bjConfig = {
           ...botState.bjConfig,
           ...body.bjConfig,
         };
         statsConfigChanged = true;
       }
-      if (body.keaConfig) {
+      if (body.keaConfig && typeof body.keaConfig === 'object') {
         botState.keaConfig = {
           ...botState.keaConfig,
           ...body.keaConfig,
         };
         statsConfigChanged = true;
       }
-      if (body.supertrendConfig) {
+      if (body.supertrendConfig && typeof body.supertrendConfig === 'object') {
         botState.supertrendConfig = {
           ...botState.supertrendConfig,
           ...body.supertrendConfig,
         };
         statsConfigChanged = true;
       }
-      if (body.telegramConfig) {
+      if (body.telegramConfig && typeof body.telegramConfig === 'object') {
         botState.telegramConfig = {
           ...botState.telegramConfig,
           ...body.telegramConfig,
         };
-      }
-      if (body.dzengiTradeConfig) {
-        botState.dzengiTradeConfig = sanitizeDzengiTradeConfig(
-          body.dzengiTradeConfig,
-          botState.dzengiTradeConfig
-        );
       }
       if (statsConfigChanged) {
         cachedStats30m = null;
@@ -1835,23 +1865,6 @@ async function startServer() {
       res.status(500).json({ error: error.message || 'Failed to save bot config' });
     }
   });
-
-  function isDzengiOwnerAllowed(req: AuthRequest): boolean {
-    const email = (req.user?.email || '').toLowerCase();
-    const uid = req.user?.uid || '';
-    const allowEnv = (process.env.DZENGI_ALLOWED_EMAIL || '').trim();
-    if (allowEnv.length > 0) {
-      const allowed = allowEnv
-        .split(',')
-        .map((s) => s.trim().toLowerCase())
-        .filter(Boolean);
-      return Boolean(email && allowed.includes(email));
-    }
-    if (!ownerUidLock && uid) {
-      ownerUidLock = uid;
-    }
-    return Boolean(uid && ownerUidLock === uid);
-  }
 
   // Безопасный прокси-статус аккаунта Dzengi и правил авто-торговли (ключи только в process.env)
   app.get('/api/dzengi/status', requireAuth, async (req: AuthRequest, res) => {
@@ -2028,19 +2041,28 @@ async function startServer() {
       const attachSlTp = body.attachSlTp !== false;
       const dryRun = body.dryRun !== false;
 
-      let price = Number(body.price) || 0;
-      if (price <= 0) {
-        const spot = await fetchLatestSpotPrice(symbol);
-        price = spot || 0;
+      // Всегда предпочитаем актуальную серверную цену, клиентскую используем только как резерв
+      let price = (await fetchLatestSpotPrice(symbol).catch(() => null)) || 0;
+      if (
+        price <= 0 &&
+        typeof body.price === 'number' &&
+        Number.isFinite(body.price) &&
+        body.price > 0
+      ) {
+        price = body.price;
       }
       if (price <= 0) {
         return res.status(400).json({ error: 'Не удалось получить текущую рыночную цену' });
       }
 
       const stopLoss =
-        typeof body.stopLoss === 'number' && body.stopLoss > 0 ? body.stopLoss : undefined;
+        typeof body.stopLoss === 'number' && Number.isFinite(body.stopLoss) && body.stopLoss > 0
+          ? body.stopLoss
+          : undefined;
       const targetPrice =
-        typeof body.targetPrice === 'number' && body.targetPrice > 0
+        typeof body.targetPrice === 'number' &&
+        Number.isFinite(body.targetPrice) &&
+        body.targetPrice > 0
           ? body.targetPrice
           : undefined;
 
@@ -2151,9 +2173,12 @@ async function startServer() {
     }
   });
 
-  // Отметка сигнала как отправленного (без дубликатов, с graceful fallback при недоступности БД)
+  // Отметка сигнала как отправленного (только для владельца)
   app.post('/api/bot/mark-sent', requireAuth, async (req: AuthRequest, res) => {
     try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
+      }
       const { signalId, symbol, strategyName, signalType, price, candleTimestamp } =
         req.body || {};
       if (typeof signalId === 'string' && signalId.length > 0) {
