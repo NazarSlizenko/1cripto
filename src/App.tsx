@@ -307,12 +307,9 @@ export default function App() {
     }
   }, []);
 
-  const fetchServerStats30m = useCallback(async (token?: string) => {
+  const fetchServerStats30m = useCallback(async (_token?: string) => {
     try {
-      const res = await fetch(
-        '/api/stats/30m',
-        token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
-      );
+      const res = await fetch('/api/stats/30m', { cache: 'no-cache' });
       if (!res.ok) return;
       const data = await res.json();
       if (data?.stats) {
@@ -374,49 +371,90 @@ export default function App() {
           }
         }
 
-        await Promise.all([fetchServerStats30m(token), fetchDzengiStatus(token)]);
+        await fetchDzengiStatus(token);
       } catch {
         // ignore network error
       }
     });
 
     return () => unsubscribe();
-  }, [fetchServerStats30m, fetchDzengiStatus]);
+  }, [fetchDzengiStatus]);
 
-  // Периодическое обновление накопленной 30m статистики раз в 20 сек (и авторизованных статусов при входе)
+  // Экономный опрос сервера: пауза в фоновых вкладках, 30м статистика раз в 3 мин (с ETag/304), Dzengi раз в 30 сек, state раз в 60 сек
   useEffect(() => {
-    const timer = setInterval(async () => {
+    const STATS_POLL_MS = 3 * 60 * 1000;
+    const BOT_STATE_POLL_MS = 60 * 1000;
+    const DZENGI_POLL_MS = 30 * 1000;
+
+    let lastStatsAt = Date.now();
+    let lastStateAt = Date.now();
+    let lastDzengiAt = Date.now();
+
+    const pollIfDue = async () => {
+      if (document.hidden) return;
+      const now = Date.now();
+
       try {
-        if (!authUser) {
+        if (now - lastStatsAt >= STATS_POLL_MS) {
+          lastStatsAt = now;
           await fetchServerStats30m();
-          return;
         }
-        const token = await authUser.getIdToken();
-        idTokenRef.current = token;
-        await Promise.all([fetchServerStats30m(token), fetchDzengiStatus(token)]);
-        const stateRes = await fetch('/api/bot/state', {
-          headers: { Authorization: `Bearer ${token}` },
-        });
-        if (stateRes.ok) {
-          const data = await stateRes.json();
-          if (Array.isArray(data.sentSignalIds)) {
-            let changed = false;
-            for (const id of data.sentSignalIds as string[]) {
-              if (!sentSignalIdsRef.current.has(id)) {
-                sentSignalIdsRef.current.add(id);
-                changed = true;
+
+        if (!authUser) return;
+
+        let token = idTokenRef.current;
+        const needDzengi = now - lastDzengiAt >= DZENGI_POLL_MS;
+        const needState = now - lastStateAt >= BOT_STATE_POLL_MS;
+        if (!needDzengi && !needState) return;
+
+        if (!token || needState) {
+          token = await authUser.getIdToken();
+          idTokenRef.current = token;
+        }
+
+        if (needDzengi) {
+          lastDzengiAt = now;
+          await fetchDzengiStatus(token);
+        }
+
+        if (needState) {
+          lastStateAt = now;
+          const stateRes = await fetch('/api/bot/state', {
+            headers: { Authorization: `Bearer ${token}` },
+          });
+          if (stateRes.ok) {
+            const data = await stateRes.json();
+            if (Array.isArray(data.sentSignalIds)) {
+              let changed = false;
+              for (const id of data.sentSignalIds as string[]) {
+                if (!sentSignalIdsRef.current.has(id)) {
+                  sentSignalIdsRef.current.add(id);
+                  changed = true;
+                }
               }
-            }
-            if (changed) {
-              setSentSignalIds(Array.from(sentSignalIdsRef.current));
+              if (changed) {
+                setSentSignalIds(Array.from(sentSignalIdsRef.current));
+              }
             }
           }
         }
       } catch {
         // ignore
       }
-    }, 20000);
-    return () => clearInterval(timer);
+    };
+
+    const timer = setInterval(pollIfDue, 15000);
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        pollIfDue();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [authUser, fetchServerStats30m, fetchDzengiStatus]);
 
   const handleSignInGoogle = async () => {

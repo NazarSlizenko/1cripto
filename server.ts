@@ -4,6 +4,8 @@
  */
 
 import express from 'express';
+import compression from 'compression';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -92,7 +94,7 @@ const __dirname = path.dirname(__filename);
 const PORT = Number(process.env.PORT) || 3000;
 const SERVER_SCAN_INTERVAL_MS = 15000;
 const STATS_SYNC_INTERVAL_MS = 30 * 60 * 1000; // 30 мин (под таймфрейм 30m), пишем в БД только при появлении новых закрытых сделок
-const STATS_CACHE_TTL_MS = 60000; // 60 сек кэш живого расчета в памяти сервера
+const STATS_CACHE_TTL_MS = 120000; // 2 мин кэш живого расчета в памяти сервера
 const DB_STATS_SNAPSHOT_TTL_MS = 5 * 60 * 1000; // 5 минут кэш снимка БД (обнуляется мгновенно при новых сделках)
 const DB_QUOTA_BACKOFF_MS = 30 * 60 * 1000;
 const DB_ERROR_BACKOFF_MS = 2 * 60 * 1000;
@@ -216,6 +218,9 @@ let cachedDbStats30m: {
 let cachedStats30m: {
   updatedAt: number;
   data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
+  json: string;
+  etag: string;
+  etagHash: string;
 } | null = null;
 
 function canUseDb(): boolean {
@@ -650,11 +655,14 @@ async function computeReconciledPairStats30m(
   };
 }
 
-async function getCachedAll30mStats(): Promise<
-  Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
-> {
+async function getCachedAll30mStatsPayload(): Promise<{
+  data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
+  json: string;
+  etag: string;
+  etagHash: string;
+}> {
   if (cachedStats30m && Date.now() - cachedStats30m.updatedAt < STATS_CACHE_TTL_MS) {
-    return cachedStats30m.data;
+    return cachedStats30m;
   }
 
   const dbData = await getCachedDbAll30mStats();
@@ -674,8 +682,19 @@ async function getCachedAll30mStats(): Promise<
     data[sym] = bundle;
   }
 
-  cachedStats30m = { updatedAt: Date.now(), data };
-  return data;
+  const json = JSON.stringify({ stats: data });
+  const etagHash = crypto.createHash('sha1').update(json).digest('hex');
+  const etag = `W/"${etagHash}"`;
+
+  cachedStats30m = { updatedAt: Date.now(), data, json, etag, etagHash };
+  return cachedStats30m;
+}
+
+async function getCachedAll30mStats(): Promise<
+  Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>
+> {
+  const payload = await getCachedAll30mStatsPayload();
+  return payload.data;
 }
 
 function appendDzengiLog(log: DzengiTradeExecutionLog): void {
@@ -1598,6 +1617,7 @@ async function runServerMarketScan(): Promise<void> {
 
 async function startServer() {
   const app = express();
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json());
 
   // Healthcheck для Render и внешних мониторов (UptimeRobot / Cron)
@@ -2104,10 +2124,16 @@ async function startServer() {
   });
 
   // Единая статистика 30м (Cloud SQL архив + свежие закрытые 30м сделки, идентичная для сайта и Telegram-бота)
-  app.get('/api/stats/30m', async (_req, res) => {
+  app.get('/api/stats/30m', async (req, res) => {
     try {
-      const stats = await getCachedAll30mStats();
-      res.json({ stats });
+      const payload = await getCachedAll30mStatsPayload();
+      res.setHeader('ETag', payload.etag);
+      res.setHeader('Cache-Control', 'no-cache');
+      const ifNoneMatch = req.headers['if-none-match'];
+      if (typeof ifNoneMatch === 'string' && ifNoneMatch.includes(payload.etagHash)) {
+        return res.status(304).end();
+      }
+      res.type('application/json').send(payload.json);
     } catch (error: any) {
       console.error('Failed to fetch 30m trade statistics:', error);
       res
@@ -2122,8 +2148,22 @@ async function startServer() {
     fs.existsSync(path.join(distPath, 'index.html'));
 
   if (isProd) {
-    app.use(express.static(distPath));
+    app.use(
+      express.static(distPath, {
+        maxAge: '30d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=2592000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
