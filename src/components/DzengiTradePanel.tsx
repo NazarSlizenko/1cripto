@@ -586,14 +586,14 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             </button>
           </div>
 
-          <div className="pt-2 border-t border-white/[0.06] space-y-2">
+          <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-[11px] font-medium text-slate-200">
-                  Частичная фиксация прибыли (лесенка)
+                  Частичная фиксация прибыли (25 / 25)
                 </div>
                 <div className="text-[10px] text-slate-500">
-                  Фиксирует долю на +50% (SL → б/у) и +75% к TP (SL → +50%)
+                  25% на +50% TP (SL → б/у) · 25% на +75% TP (SL → +50% TP) · 50% → TP
                 </div>
               </div>
               <button
@@ -606,6 +606,7 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
                   onUpdateConfig({
                     ...config,
                     autoPartialTp: !(config.autoPartialTp ?? true),
+                    partialTpMode: 'ladder_25_25',
                   })
                 }
                 className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
@@ -622,88 +623,11 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
               </button>
             </div>
 
-            {(config.autoPartialTp ?? true) && (() => {
-              const mode = config.partialTpMode ?? 'ladder_25_25';
-              const singlePct = config.partialTpPercent ?? 50;
-              const p1 = mode === 'ladder_35_35' ? 35 : mode === 'single' ? singlePct : 25;
-              const p2 = mode === 'ladder_35_35' ? 35 : mode === 'single' ? 0 : 25;
-              const rem = 100 - p1 - p2;
-              const out50 = p1 * 0.5;
-              const out75 = mode === 'single' ? out50 : p1 * 0.5 + p2 * 0.75 + rem * 0.5;
-              const out100 = mode === 'single' ? p1 * 0.5 + rem : p1 * 0.5 + p2 * 0.75 + rem;
-
-              return (
-                <div className="space-y-1.5">
-                  <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#11151D] border border-white/[0.06] rounded-md">
-                    {(
-                      [
-                        { id: 'ladder_25_25', label: '25 / 25 · Опт.' },
-                        { id: 'ladder_35_35', label: '35 / 35 · Защ.' },
-                        { id: 'single', label: '1 шаг (+50%)' },
-                      ] as const
-                    ).map((opt) => {
-                      const active = mode === opt.id;
-                      return (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          disabled={saving}
-                          onClick={() =>
-                            onUpdateConfig({ ...config, partialTpMode: opt.id })
-                          }
-                          className={`py-1 px-1.5 rounded text-[10px] font-medium cursor-pointer transition-colors ${
-                            active
-                              ? 'bg-emerald-500/20 text-emerald-300 font-semibold'
-                              : 'text-slate-400 hover:text-slate-200'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {mode === 'single' && (
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[10px] text-slate-400">Доля на +50% TP</span>
-                      <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#11151D] border border-white/[0.06] rounded-md w-[150px]">
-                        {([25, 50, 75] as const).map((pct) => {
-                          const active = singlePct === pct;
-                          return (
-                            <button
-                              key={pct}
-                              type="button"
-                              disabled={saving}
-                              onClick={() =>
-                                onUpdateConfig({ ...config, partialTpPercent: pct })
-                              }
-                              className={`py-1 rounded text-[10px] font-mono tabular-nums cursor-pointer transition-colors ${
-                                active
-                                  ? 'bg-emerald-500/20 text-emerald-300 font-semibold'
-                                  : 'text-slate-400 hover:text-slate-200'
-                              }`}
-                            >
-                              {pct}%
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="text-[10px] font-mono tabular-nums text-slate-400 flex flex-wrap items-center gap-x-2.5 gap-y-0.5">
-                    <span>
-                      {mode === 'single'
-                        ? `Схема: ${p1}% @ +50% / ${rem}% → TP`
-                        : `Схема: ${p1}% @ +50% · ${p2}% @ +75% · ${rem}% → TP`}
-                    </span>
-                    <span className="text-emerald-400/90">
-                      Итог от TP: +{out50.toFixed(1)}% / +{out75.toFixed(1)}% / +{out100.toFixed(1)}%
-                    </span>
-                  </div>
-                </div>
-              );
-            })()}
+            {(config.autoPartialTp ?? true) && (
+              <div className="text-[10px] font-mono tabular-nums text-emerald-400/90">
+                Итог от TP: +12.5% (откат &gt;50%) / +56.3% (откат &gt;75%) / +81.3% (полный TP)
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -1139,7 +1063,10 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
       <div className="rounded-xl border border-white/[0.08] bg-[#0B0E14] overflow-hidden">
         <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
           <span className="text-xs font-semibold text-white">
-            Журнал ордеров{logs.length > 0 ? ` (${logs.length})` : ''}
+            Журнал ордеров
+            {logs.length > 0
+              ? ` (${logs.length > 50 ? `50 из ${logs.length}` : logs.length})`
+              : ''}
           </span>
           {currentSpotPrice > 0 && (
             <span className="text-[10px] font-mono tabular-nums text-slate-500">
@@ -1152,8 +1079,8 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             Записей пока нет — здесь будут появляться исполнения, симуляции, пропуски и ошибки по сигналам или ручным кнопкам.
           </div>
         ) : (
-          <div className="divide-y divide-white/[0.06] max-h-[260px] overflow-y-auto">
-            {logs.slice(0, 30).map((log) => {
+          <div className="divide-y divide-white/[0.06] max-h-[360px] overflow-y-auto">
+            {logs.slice(0, 50).map((log) => {
               const hasOutcome = typeof log.priceChangePercent === 'number';
               const pxPct = log.priceChangePercent ?? 0;
               const pnlPct = log.pnlPercent;

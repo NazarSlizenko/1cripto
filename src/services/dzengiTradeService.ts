@@ -1895,41 +1895,16 @@ export interface PartialTpPlan {
   runnerPct: number;
 }
 
-export function getPartialTpPlan(config: {
+export function getPartialTpPlan(_config?: {
   partialTpMode?: DzengiPartialTpMode;
   partialTpPercent?: number;
 }): PartialTpPlan {
-  const mode: DzengiPartialTpMode =
-    config.partialTpMode === 'ladder_35_35' ||
-    config.partialTpMode === 'single' ||
-    config.partialTpMode === 'ladder_25_25'
-      ? config.partialTpMode
-      : 'ladder_25_25';
-
-  if (mode === 'single') {
-    const pct = Math.max(10, Math.min(90, Math.round(config.partialTpPercent ?? 50)));
-    return {
-      mode,
-      stages: [
-        {
-          stage: 1,
-          atProgress: 0.5,
-          shareOfInitial: pct,
-          relativePctOfRemaining: pct,
-          moveSlToProgress: 0,
-          label: `PARTIAL TP ${pct}% (+50%)`,
-        },
-      ],
-      runnerPct: 100 - pct,
-    };
-  }
-
-  const p1 = mode === 'ladder_35_35' ? 35 : 25;
-  const p2 = mode === 'ladder_35_35' ? 35 : 25;
-  const rel2 = Math.max(10, Math.min(90, Math.round((p2 / (100 - p1)) * 100)));
+  const p1 = 25;
+  const p2 = 25;
+  const rel2 = Math.round((p2 / (100 - p1)) * 100);
 
   return {
-    mode,
+    mode: 'ladder_25_25',
     stages: [
       {
         stage: 1,
