@@ -271,6 +271,9 @@ export default function App() {
   const [dzengiAccount, setDzengiAccount] = useState<DzengiAccountSummary | null>(null);
   const [dzengiPositions, setDzengiPositions] = useState<DzengiOpenPosition[]>([]);
   const [dzengiLogs, setDzengiLogs] = useState<DzengiTradeExecutionLog[]>([]);
+  const [dzengiClosedTrades, setDzengiClosedTrades] = useState<DzengiTradeExecutionLog[]>([]);
+  const [dzengiClosedSyncing, setDzengiClosedSyncing] = useState<boolean>(false);
+  const dzengiClosedVersionRef = useRef<number>(0);
   const [dzengiAccountError, setDzengiAccountError] = useState<string | null>(null);
   const [dzengiFeedback, setDzengiFeedback] = useState<{
     type: 'success' | 'error';
@@ -280,33 +283,91 @@ export default function App() {
     DEFAULT_DZENGI_TRADE_CONFIG
   );
 
-  const fetchDzengiStatus = useCallback(async (tokenOverride?: string) => {
+  const fetchDzengiClosedTrades = useCallback(async (tokenOverride?: string, force = false) => {
     const token = tokenOverride || idTokenRef.current;
     if (!token) return;
-    setDzengiLoading(true);
     try {
-      const res = await fetch('/api/dzengi/status', {
+      const res = await fetch('/api/dzengi/closed-trades', {
         headers: { Authorization: `Bearer ${token}` },
+        cache: force ? 'no-cache' : 'default',
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => null);
-        if (err?.error) setDzengiAccountError(err.error);
-        return;
-      }
+      if (res.status === 304 || !res.ok) return;
       const data = await res.json();
-      setDzengiConfigured(Boolean(data.configured));
-      setDzengiDemo(Boolean(data.demo));
-      if (data.config) setDzengiConfig(data.config);
-      if (Array.isArray(data.logs)) setDzengiLogs(data.logs);
-      setDzengiAccount(data.account || null);
-      setDzengiPositions(Array.isArray(data.positions) ? data.positions : []);
-      setDzengiAccountError(data.accountError || null);
+      if (Array.isArray(data?.trades)) {
+        setDzengiClosedTrades(data.trades);
+      }
+      if (typeof data?.version === 'number') {
+        dzengiClosedVersionRef.current = data.version;
+      }
     } catch {
-      // ignore transient network error
-    } finally {
-      setDzengiLoading(false);
+      // ignore transient error
     }
   }, []);
+
+  const handleSyncDzengiClosedHistory = useCallback(async () => {
+    const token = idTokenRef.current;
+    if (!token || dzengiClosedSyncing) return;
+    setDzengiClosedSyncing(true);
+    try {
+      const res = await fetch('/api/dzengi/closed-trades/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json().catch(() => null);
+        await fetchDzengiClosedTrades(token, true);
+        if (typeof data?.addedCount === 'number' && data.addedCount > 0) {
+          setDzengiFeedback({
+            type: 'success',
+            message: `Загружено новых закрытых сделок в БД: ${data.addedCount}`,
+          });
+        }
+      }
+    } catch {
+      // ignore transient error
+    } finally {
+      setDzengiClosedSyncing(false);
+    }
+  }, [dzengiClosedSyncing, fetchDzengiClosedTrades]);
+
+  const fetchDzengiStatus = useCallback(
+    async (tokenOverride?: string) => {
+      const token = tokenOverride || idTokenRef.current;
+      if (!token) return;
+      setDzengiLoading(true);
+      try {
+        const res = await fetch('/api/dzengi/status', {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => null);
+          if (err?.error) setDzengiAccountError(err.error);
+          return;
+        }
+        const data = await res.json();
+        setDzengiConfigured(Boolean(data.configured));
+        setDzengiDemo(Boolean(data.demo));
+        if (data.config) setDzengiConfig(data.config);
+        if (Array.isArray(data.logs)) setDzengiLogs(data.logs);
+        setDzengiAccount(data.account || null);
+        setDzengiPositions(Array.isArray(data.positions) ? data.positions : []);
+        setDzengiAccountError(data.accountError || null);
+        const serverClosedVer =
+          typeof data.closedTradesVersion === 'number' ? data.closedTradesVersion : 0;
+        if (
+          dzengiClosedVersionRef.current === 0 ||
+          (serverClosedVer > 0 && serverClosedVer !== dzengiClosedVersionRef.current)
+        ) {
+          void fetchDzengiClosedTrades(token, true);
+        }
+      } catch {
+        // ignore transient network error
+      } finally {
+        setDzengiLoading(false);
+      }
+    },
+    [fetchDzengiClosedTrades]
+  );
 
   const fetchServerStats30m = useCallback(async (_token?: string) => {
     try {
@@ -1961,7 +2022,11 @@ export default function App() {
           })()}
 
           {rightPanelTab === 'trading' && (
-            <DzengiClosedTradesChart logs={dzengiLogs} />
+            <DzengiClosedTradesChart
+              logs={dzengiClosedTrades.length > 0 ? dzengiClosedTrades : dzengiLogs}
+              onSyncHistory={dzengiConfigured ? handleSyncDzengiClosedHistory : undefined}
+              syncingHistory={dzengiClosedSyncing}
+            />
           )}
         </div>
 

@@ -85,12 +85,15 @@ import {
   getLatestBotConfig,
   getRecentSentSignalIds,
   getUserBotConfig,
+  loadAllDzengiClosedTradesFromDb,
+  makeDzengiClosedTradeKey,
   markSignalSentInDb,
   saveCompletedTrades30m,
   Symbol30mStatsBundle,
   updateLatestDzengiLogsInDb,
   updateLatestDzengiStrategyPositionsInDb,
   updateLatestTelegramConfigInDb,
+  upsertDzengiClosedTradesInDb,
   upsertUserBotConfig,
 } from './src/db/repository.ts';
 
@@ -182,6 +185,11 @@ let botState: ServerBotState = { ...defaultState };
 const sentSet = new Set<string>();
 const executedTradeSignalIds = new Set<string>();
 const dzengiExecutionLogs: DzengiTradeExecutionLog[] = [];
+const dzengiClosedTradesMap = new Map<string, DzengiTradeExecutionLog>();
+let dzengiClosedTradesVersion = 1;
+let dzengiClosedTradesCache: { version: number; etag: string; gzip: Buffer; count: number } | null =
+  null;
+let hasDoneInitialDzengiBackfill = false;
 const knownDzengiPositions = new Map<string, DzengiOpenPosition>();
 const recentlyClosedPositionIds = new Set<string>();
 const breakevenMovedPositionIds = new Set<string>();
@@ -430,6 +438,35 @@ async function hydrateStateFromDbOnce(): Promise<void> {
     for (const id of recentSent) {
       rememberSignalId(id);
     }
+
+    // Загружаем полную историю закрытых сделок Dzengi из отдельной таблицы dzengi_closed_trades
+    const dbClosedTrades = await loadAllDzengiClosedTradesFromDb();
+    for (const tr of dbClosedTrades) {
+      recordClosedDzengiTrade(tr, false);
+    }
+
+    // Однократный перенос существующих CLOSE/PARTIAL_TP из старого журнала __dzengiLogs в dzengi_closed_trades
+    const migratedFromLogs: DzengiTradeExecutionLog[] = [];
+    for (const log of dzengiExecutionLogs) {
+      if (isValidClosedTradeForAnalytics(log)) {
+        const key = makeDzengiClosedTradeKey(log);
+        const existed = dzengiClosedTradesMap.has(key);
+        const merged = mergeClosedDzengiTrade(dzengiClosedTradesMap.get(key), log);
+        if (!existed || merged !== dzengiClosedTradesMap.get(key)) {
+          dzengiClosedTradesMap.set(key, merged);
+          migratedFromLogs.push(merged);
+        }
+      }
+    }
+    if (migratedFromLogs.length > 0) {
+      bumpDzengiClosedTradesCache();
+      if (canUseDb()) {
+        upsertDzengiClosedTradesInDb(migratedFromLogs).catch((err) =>
+          handleDbError('upsertDzengiClosedTradesInDb', err)
+        );
+      }
+    }
+
     dbHydrated = true;
   } catch (err) {
     handleDbError('hydrateStateFromDbOnce', err);
@@ -763,6 +800,156 @@ function getPairStrategyPfFromStats(
   return st.profitFactor;
 }
 
+function isValidClosedTradeForAnalytics(log: DzengiTradeExecutionLog): boolean {
+  if (log.action !== 'CLOSE' && log.action !== 'PARTIAL_TP') return false;
+  if (log.status !== 'EXECUTED' && log.status !== 'SIMULATED') return false;
+  if (!log.timestamp || log.timestamp <= 0) return false;
+  const hasUsd = typeof log.pnlUsd === 'number' && Number.isFinite(log.pnlUsd);
+  const hasPct = typeof log.pnlPercent === 'number' && Number.isFinite(log.pnlPercent);
+  const hasPrices =
+    typeof log.entryPrice === 'number' &&
+    log.entryPrice > 0 &&
+    typeof log.exitPrice === 'number' &&
+    log.exitPrice > 0;
+  return hasUsd || hasPct || hasPrices;
+}
+
+function mergeClosedDzengiTrade(
+  prev: DzengiTradeExecutionLog | undefined,
+  next: DzengiTradeExecutionLog
+): DzengiTradeExecutionLog {
+  const key = makeDzengiClosedTradeKey(next);
+  if (!prev) {
+    return { ...next, id: key };
+  }
+  const prevIsExt = prev.signalType === 'Вручную / Биржа';
+  const nextIsExt = next.signalType === 'Вручную / Биржа';
+  const keepPrevStrategy = !prevIsExt && nextIsExt;
+
+  const entryPrice =
+    typeof next.entryPrice === 'number' && next.entryPrice > 0
+      ? next.entryPrice
+      : prev.entryPrice;
+  const exitPrice =
+    typeof next.exitPrice === 'number' && next.exitPrice > 0
+      ? next.exitPrice
+      : prev.exitPrice;
+  const pnlUsd =
+    typeof next.pnlUsd === 'number' && Number.isFinite(next.pnlUsd)
+      ? next.pnlUsd
+      : prev.pnlUsd;
+  const pnlPercent =
+    typeof next.pnlPercent === 'number' && Number.isFinite(next.pnlPercent)
+      ? next.pnlPercent
+      : prev.pnlPercent;
+  const grossPnlUsd =
+    typeof next.grossPnlUsd === 'number' && Number.isFinite(next.grossPnlUsd)
+      ? next.grossPnlUsd
+      : prev.grossPnlUsd;
+  const feeUsd =
+    typeof next.feeUsd === 'number' && Number.isFinite(next.feeUsd) && next.feeUsd > 0
+      ? next.feeUsd
+      : prev.feeUsd;
+  const exchangeSynced = Boolean(prev.exchangeSynced || next.exchangeSynced);
+  const nextTs =
+    next.id.startsWith('dz-hist-') && next.timestamp > 0
+      ? next.timestamp
+      : prev.timestamp > 0
+      ? prev.timestamp
+      : next.timestamp;
+  const strategyId = keepPrevStrategy ? prev.strategyId : next.strategyId || prev.strategyId;
+  const signalType = keepPrevStrategy ? prev.signalType : next.signalType || prev.signalType;
+  const marginUsd = next.marginUsd > 0 ? next.marginUsd : prev.marginUsd;
+  const quantity = next.quantity > 0 ? next.quantity : prev.quantity;
+  const leverage = Math.max(prev.leverage || 1, next.leverage || 1);
+
+  const changed =
+    prev.timestamp !== nextTs ||
+    prev.strategyId !== strategyId ||
+    prev.signalType !== signalType ||
+    prev.entryPrice !== entryPrice ||
+    prev.exitPrice !== exitPrice ||
+    prev.pnlUsd !== pnlUsd ||
+    prev.pnlPercent !== pnlPercent ||
+    prev.grossPnlUsd !== grossPnlUsd ||
+    prev.feeUsd !== feeUsd ||
+    prev.exchangeSynced !== exchangeSynced ||
+    prev.marginUsd !== marginUsd ||
+    prev.quantity !== quantity ||
+    prev.leverage !== leverage;
+
+  if (!changed) return prev;
+
+  return {
+    ...prev,
+    ...next,
+    id: key,
+    timestamp: nextTs,
+    strategyId,
+    signalType,
+    entryPrice,
+    exitPrice,
+    price: exitPrice ?? next.price ?? prev.price,
+    pnlUsd,
+    pnlPercent,
+    grossPnlUsd,
+    feeUsd,
+    exchangeSynced,
+    marginUsd,
+    quantity,
+    leverage,
+  };
+}
+
+function bumpDzengiClosedTradesCache(): void {
+  dzengiClosedTradesVersion += 1;
+  dzengiClosedTradesCache = null;
+}
+
+function recordClosedDzengiTrade(log: DzengiTradeExecutionLog, persist = true): boolean {
+  if (!isValidClosedTradeForAnalytics(log)) return false;
+  const key = makeDzengiClosedTradeKey(log);
+  const prev = dzengiClosedTradesMap.get(key);
+  const merged = mergeClosedDzengiTrade(prev, log);
+  if (prev && merged === prev) return false;
+  dzengiClosedTradesMap.set(key, merged);
+  bumpDzengiClosedTradesCache();
+  if (persist && canUseDb()) {
+    upsertDzengiClosedTradesInDb([merged]).catch((err) =>
+      handleDbError('upsertDzengiClosedTradesInDb', err)
+    );
+  }
+  return true;
+}
+
+function getDzengiClosedTradesCache(): {
+  version: number;
+  etag: string;
+  gzip: Buffer;
+  count: number;
+} {
+  if (dzengiClosedTradesCache && dzengiClosedTradesCache.version === dzengiClosedTradesVersion) {
+    return dzengiClosedTradesCache;
+  }
+  const list = Array.from(dzengiClosedTradesMap.values()).sort(
+    (a, b) => a.timestamp - b.timestamp
+  );
+  const payloadJson = JSON.stringify({
+    version: dzengiClosedTradesVersion,
+    totalCount: list.length,
+    trades: list,
+  });
+  const gzip = zlib.gzipSync(Buffer.from(payloadJson, 'utf8'));
+  const etag = `W/"dz-closed-v${dzengiClosedTradesVersion}-${list.length}-${gzip.length}"`;
+  dzengiClosedTradesCache = {
+    version: dzengiClosedTradesVersion,
+    etag,
+    gzip,
+    count: list.length,
+  };
+  return dzengiClosedTradesCache;
+}
+
 function appendDzengiLog(log: DzengiTradeExecutionLog): void {
   dzengiExecutionLogs.unshift(log);
   if (dzengiExecutionLogs.length > 150) {
@@ -773,6 +960,7 @@ function appendDzengiLog(log: DzengiTradeExecutionLog): void {
       handleDbError('updateLatestDzengiLogsInDb', err)
     );
   }
+  recordClosedDzengiTrade(log, true);
 }
 
 function markClosedPositionId(positionId: string): void {
@@ -1021,17 +1209,29 @@ function scheduleDzengiHistoryRefresh(delayMs = 4000): void {
   }, delayMs);
 }
 
-async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
-  if (!isDzengiTradingConfigured().configured) return;
+async function syncDzengiClosedHistoryIntoLogs(
+  force = false,
+  limitOverride?: number
+): Promise<number> {
+  if (!isDzengiTradingConfigured().configured) return 0;
   if (!force && Date.now() - lastDzengiClosedHistorySyncAt < DZENGI_CLOSED_HISTORY_SYNC_MS) {
-    return;
+    return 0;
   }
   lastDzengiClosedHistorySyncAt = Date.now();
 
-  const history = await fetchDzengiClosedHistory(100).catch(() => []);
-  if (history.length === 0) return;
+  const hasLiveClosedInDb = Array.from(dzengiClosedTradesMap.values()).some(
+    (t) => t.status === 'EXECUTED' && t.action === 'CLOSE'
+  );
+  const fetchLimit =
+    limitOverride ?? (!hasDoneInitialDzengiBackfill || !hasLiveClosedInDb ? 500 : 100);
+  hasDoneInitialDzengiBackfill = true;
+
+  const history = await fetchDzengiClosedHistory(fetchLimit).catch(() => []);
+  if (history.length === 0) return 0;
 
   let changed = 0;
+  const closedUpserts: DzengiTradeExecutionLog[] = [];
+  let addedClosedCount = 0;
 
   // Автоматическая очистка битых dz-hist-* записей от старой версии (одинаковое время sync и/или пустые цены+PnL)
   const histBySecCount = new Map<number, number>();
@@ -1058,7 +1258,7 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
     }
   }
 
-  // Карты для восстановления реальной стратегии и цены входа по positionId (после удаления из active registry)
+  // Карты для восстановления реальной стратегии и цены входа по positionId (включая постоянную таблицу БД)
   const botLogByPosId = new Map<string, DzengiTradeExecutionLog>();
   const existingCloseByPosId = new Map<string, number>();
   for (let i = 0; i < dzengiExecutionLogs.length; i++) {
@@ -1083,10 +1283,21 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
     if (!item.positionId) continue;
     const tracked = strategyPositionsRegistry.find((r) => r.positionId === item.positionId);
     const botLog = botLogByPosId.get(item.positionId);
-    const resolvedStrategyId = tracked?.strategyId ?? botLog?.strategyId;
-    const isExternal = !tracked && !botLog;
-    const fallbackEntryPrice = botLog?.entryPrice ?? (botLog?.action === 'OPEN' ? botLog.price : undefined);
-    const fallbackMarginUsd = botLog?.marginUsd && botLog.marginUsd > 0 ? botLog.marginUsd : undefined;
+    const savedClose = dzengiClosedTradesMap.get(`close:${item.positionId}`);
+    const savedWasBot = savedClose && savedClose.signalType !== 'Вручную / Биржа';
+    const resolvedStrategyId =
+      tracked?.strategyId ?? botLog?.strategyId ?? (savedWasBot ? savedClose.strategyId : undefined);
+    const isExternal = !tracked && !botLog && !savedWasBot;
+    const fallbackEntryPrice =
+      botLog?.entryPrice ??
+      (botLog?.action === 'OPEN' ? botLog.price : undefined) ??
+      savedClose?.entryPrice;
+    const fallbackMarginUsd =
+      botLog?.marginUsd && botLog.marginUsd > 0
+        ? botLog.marginUsd
+        : savedClose?.marginUsd && savedClose.marginUsd > 0
+        ? savedClose.marginUsd
+        : undefined;
 
     const settled = createDzengiCloseLogFromHistoryItem(item, {
       strategyId: resolvedStrategyId,
@@ -1094,6 +1305,18 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
       fallbackEntryPrice,
       fallbackMarginUsd,
     });
+
+    // Сохраняем в постоянное хранилище dzengi_closed_trades (НИКОГДА не вытесняется лимитом журнала)
+    if (isValidClosedTradeForAnalytics(settled)) {
+      const dbKey = makeDzengiClosedTradeKey(settled);
+      const prevDb = dzengiClosedTradesMap.get(dbKey);
+      const mergedDb = mergeClosedDzengiTrade(prevDb, settled);
+      if (!prevDb || mergedDb !== prevDb) {
+        if (!prevDb) addedClosedCount += 1;
+        dzengiClosedTradesMap.set(dbKey, mergedDb);
+        closedUpserts.push(mergedDb);
+      }
+    }
 
     const existingIdx = existingCloseByPosId.get(item.positionId);
     if (existingIdx !== undefined) {
@@ -1159,13 +1382,22 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
       continue;
     }
 
-    // Не добавляем в журнал пустые или без реального времени записи (иначе они забьют топ с одинаковым временем)
+    // Не добавляем в журнал пустые или без реального времени записи
     if (settled.timestamp <= 0) continue;
     if (!settled.entryPrice && !settled.exitPrice && typeof settled.pnlUsd !== 'number') continue;
 
     dzengiExecutionLogs.push(settled);
     existingCloseByPosId.set(item.positionId, dzengiExecutionLogs.length - 1);
     changed += 1;
+  }
+
+  if (closedUpserts.length > 0) {
+    bumpDzengiClosedTradesCache();
+    if (canUseDb()) {
+      upsertDzengiClosedTradesInDb(closedUpserts).catch((err) =>
+        handleDbError('upsertDzengiClosedTradesInDb', err)
+      );
+    }
   }
 
   if (changed > 0) {
@@ -1179,6 +1411,8 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
       );
     }
   }
+
+  return addedClosedCount;
 }
 
 function getEntrySideFromSignal(signalType: string): 'BUY' | 'SELL' | null {
@@ -2352,12 +2586,59 @@ async function startServer() {
         demo,
         config: botState.dzengiTradeConfig,
         logs: dzengiExecutionLogs.slice(0, 100),
+        closedTradesVersion: dzengiClosedTradesVersion,
+        closedTradesCount: dzengiClosedTradesMap.size,
         account,
         positions,
         accountError,
       });
     } catch (error: any) {
       res.status(500).json({ error: error.message || 'Failed to load Dzengi status' });
+    }
+  });
+
+  // Полная история закрытых сделок из таблицы БД dzengi_closed_trades (ETag + pre-gzipped кэш)
+  app.get('/api/dzengi/closed-trades', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
+      }
+      await hydrateStateFromDbOnce();
+      const cache = getDzengiClosedTradesCache();
+      res.setHeader('ETag', cache.etag);
+      res.setHeader('Cache-Control', 'private, no-cache');
+      res.setHeader('Vary', 'Accept-Encoding');
+      if (req.headers['if-none-match'] === cache.etag) {
+        return res.status(304).end();
+      }
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      const acceptEncoding = String(req.headers['accept-encoding'] || '');
+      if (acceptEncoding.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        return res.status(200).send(cache.gzip);
+      }
+      return res.status(200).send(zlib.gunzipSync(cache.gzip));
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to load closed trades' });
+    }
+  });
+
+  // Принудительная догрузка глубокой истории с Dzengi API в БД (без удаления старых записей)
+  app.post('/api/dzengi/closed-trades/sync', requireAuth, async (req: AuthRequest, res) => {
+    try {
+      if (!isDzengiOwnerAllowed(req)) {
+        return res.status(403).json({ error: 'Доступ ограничен владельцем аккаунта' });
+      }
+      await hydrateStateFromDbOnce();
+      const addedCount = await syncDzengiClosedHistoryIntoLogs(true, 500);
+      res.json({
+        ok: true,
+        addedCount,
+        version: dzengiClosedTradesVersion,
+        totalCount: dzengiClosedTradesMap.size,
+      });
+    } catch (error: any) {
+      res.status(500).json({ error: error.message || 'Failed to sync closed trades' });
     }
   });
 
@@ -2589,7 +2870,7 @@ async function startServer() {
       const trackedPos = strategyPositionsRegistry.find((r) => r.positionId === positionId);
       const startedAt = Date.now();
       markClosedPositionId(positionId);
-      const closed = await closeDzengiPositionById(positionId);
+      const closed = await closeDzengiPositionById(positionId, pos?.accountId);
       if (!closed.ok) {
         return res.status(400).json({ ok: false, error: closed.error });
       }

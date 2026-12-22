@@ -125,6 +125,40 @@ export const sentSignals = pgTable('sent_signals', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+// Таблица всех закрытых сделок Dzengi (полная история для графика доходности и статистики, не вытесняется лимитом журнала ордеров)
+export const dzengiClosedTrades = pgTable(
+  'dzengi_closed_trades',
+  {
+    id: serial('id').primaryKey(),
+    tradeKey: text('trade_key').notNull().unique(),
+    positionId: text('position_id'),
+    timestamp: bigint('timestamp', { mode: 'number' }).notNull(),
+    symbol: text('symbol').notNull(),
+    dzengiSymbol: text('dzengi_symbol').notNull(),
+    strategyId: text('strategy_id').notNull(),
+    action: text('action').notNull(), // 'CLOSE' | 'PARTIAL_TP'
+    status: text('status').notNull(), // 'EXECUTED' | 'SIMULATED'
+    signalType: text('signal_type').notNull(),
+    marketMode: text('market_mode').notNull().default('LEVERAGE'),
+    leverage: doublePrecision('leverage').notNull().default(1),
+    quantity: doublePrecision('quantity').notNull().default(0),
+    marginUsd: doublePrecision('margin_usd').notNull().default(0),
+    entryPrice: doublePrecision('entry_price'),
+    exitPrice: doublePrecision('exit_price'),
+    priceChangePercent: doublePrecision('price_change_percent'),
+    pnlPercent: doublePrecision('pnl_percent'),
+    pnlUsd: doublePrecision('pnl_usd'),
+    grossPnlUsd: doublePrecision('gross_pnl_usd'),
+    feeUsd: doublePrecision('fee_usd'),
+    exchangeSynced: boolean('exchange_synced').notNull().default(false),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('dzengi_closed_trades_ts_idx').on(table.timestamp),
+    index('dzengi_closed_trades_pos_idx').on(table.positionId),
+  ]
+);
+
 export const usersRelations = relations(users, ({ one }) => ({
   botConfig: one(botConfigs, {
     fields: [users.uid],

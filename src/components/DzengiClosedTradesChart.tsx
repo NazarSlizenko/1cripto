@@ -13,6 +13,8 @@ import {
 
 interface DzengiClosedTradesChartProps {
   logs: DzengiTradeExecutionLog[];
+  onSyncHistory?: () => void;
+  syncingHistory?: boolean;
 }
 
 type TradeFilterMode = 'all' | 'live' | 'sim';
@@ -57,13 +59,15 @@ function formatSignedPct(val: number): string {
 
 export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = ({
   logs,
+  onSyncHistory,
+  syncingHistory = false,
 }) => {
   const [filterMode, setFilterMode] = useState<TradeFilterMode>('all');
   const [unit, setUnit] = useState<MetricUnit>('usd');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
   const closedTradesAsc = useMemo<NormalizedClosedTrade[]>(() => {
-    const items: NormalizedClosedTrade[] = [];
+    const dedupMap = new Map<string, NormalizedClosedTrade>();
     for (const log of logs) {
       if (log.action !== 'CLOSE' && log.action !== 'PARTIAL_TP') continue;
       if (log.status !== 'EXECUTED' && log.status !== 'SIMULATED') continue;
@@ -91,8 +95,10 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       if (!hasPct && !hasUsd) continue;
 
       const pnlUsd = hasUsd ? log.pnlUsd! : 0;
+      const pid = String(log.positionId || log.orderId || '').trim();
+      const dedupKey = log.action === 'CLOSE' && pid ? `close:${pid}` : log.id;
 
-      items.push({
+      const nextItem: NormalizedClosedTrade = {
         id: log.id,
         timestamp: log.timestamp,
         symbol: log.symbol,
@@ -113,9 +119,26 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
             : undefined,
         exchangeSynced: Boolean(log.exchangeSynced),
         isExternal: log.signalType === 'Вручную / Биржа',
-      });
+      };
+
+      const prev = dedupMap.get(dedupKey);
+      if (!prev) {
+        dedupMap.set(dedupKey, nextItem);
+      } else {
+        const prevScore =
+          (prev.exchangeSynced ? 4 : 0) +
+          (prev.feeUsd ? 2 : 0) +
+          (prev.entryPrice && prev.exitPrice ? 2 : 0) +
+          (!prev.isExternal ? 1 : 0);
+        const nextScore =
+          (nextItem.exchangeSynced ? 4 : 0) +
+          (nextItem.feeUsd ? 2 : 0) +
+          (nextItem.entryPrice && nextItem.exitPrice ? 2 : 0) +
+          (!nextItem.isExternal ? 1 : 0);
+        dedupMap.set(dedupKey, nextScore >= prevScore ? { ...prev, ...nextItem } : prev);
+      }
     }
-    return items.sort((a, b) => a.timestamp - b.timestamp);
+    return Array.from(dedupMap.values()).sort((a, b) => a.timestamp - b.timestamp);
   }, [logs, filterMode]);
 
   const effectiveUnit: MetricUnit = useMemo(() => {
@@ -570,6 +593,18 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
               </button>
             ))}
           </div>
+
+          {onSyncHistory && (
+            <button
+              type="button"
+              onClick={onSyncHistory}
+              disabled={syncingHistory}
+              title="Догрузить закрытые сделки с Dzengi в базу данных (старые записи не удаляются)"
+              className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#11151D] border border-white/[0.06] text-slate-300 hover:text-white hover:border-white/[0.14] disabled:opacity-50 transition-colors cursor-pointer"
+            >
+              {syncingHistory ? 'Синхронизация...' : 'Синхр. БД'}
+            </button>
+          )}
         </div>
       </div>
 

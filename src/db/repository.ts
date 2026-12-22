@@ -3,9 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { and, desc, eq, gte, like, lt, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, like, lt, sql } from 'drizzle-orm';
 import { createPool, db, isDatabaseConfigured } from './index.ts';
-import { botConfigs, monthlyStats, sentSignals, trades } from './schema.ts';
+import { botConfigs, dzengiClosedTrades, monthlyStats, sentSignals, trades } from './schema.ts';
 import {
   BjBotConfig,
   CompletedTradeRecord,
@@ -889,5 +889,212 @@ export async function updateLatestDzengiStrategyPositionsInDb(
       .where(eq(botConfigs.id, rows[0].id));
   } catch (error) {
     console.error('Database query failed (updateLatestDzengiStrategyPositionsInDb):', error);
+  }
+}
+
+let dzengiClosedTradesTableEnsured = false;
+
+export function makeDzengiClosedTradeKey(log: DzengiTradeExecutionLog): string {
+  const pid = String(log.positionId || log.orderId || '').trim();
+  if (log.action === 'CLOSE' && pid) {
+    return `close:${pid}`;
+  }
+  if (log.action === 'PARTIAL_TP') {
+    const tsSec = log.timestamp > 0 ? Math.floor(log.timestamp / 1000) : 0;
+    const qtyKey = Number.isFinite(log.quantity) ? log.quantity.toFixed(6) : '0';
+    return pid && tsSec > 0 ? `ptp:${pid}:${tsSec}:${qtyKey}` : `ptp:${log.id}`;
+  }
+  return `log:${log.id}`;
+}
+
+export async function ensureDzengiClosedTradesTable(): Promise<boolean> {
+  if (dzengiClosedTradesTableEnsured) return true;
+  if (!isDatabaseConfigured()) return false;
+  const pool = createPool();
+  try {
+    const check = await pool.query(`SELECT to_regclass('public.dzengi_closed_trades') AS reg`);
+    if (check.rows?.[0]?.reg) {
+      dzengiClosedTradesTableEnsured = true;
+      return true;
+    }
+  } catch {
+    // ignore check error and try creation below
+  }
+
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS dzengi_closed_trades (
+        id SERIAL PRIMARY KEY,
+        trade_key TEXT NOT NULL UNIQUE,
+        position_id TEXT,
+        timestamp BIGINT NOT NULL,
+        symbol TEXT NOT NULL,
+        dzengi_symbol TEXT NOT NULL,
+        strategy_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        status TEXT NOT NULL,
+        signal_type TEXT NOT NULL,
+        market_mode TEXT NOT NULL DEFAULT 'LEVERAGE',
+        leverage DOUBLE PRECISION NOT NULL DEFAULT 1,
+        quantity DOUBLE PRECISION NOT NULL DEFAULT 0,
+        margin_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+        entry_price DOUBLE PRECISION,
+        exit_price DOUBLE PRECISION,
+        price_change_percent DOUBLE PRECISION,
+        pnl_percent DOUBLE PRECISION,
+        pnl_usd DOUBLE PRECISION,
+        gross_pnl_usd DOUBLE PRECISION,
+        fee_usd DOUBLE PRECISION,
+        exchange_synced BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMP NOT NULL DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS dzengi_closed_trades_ts_idx
+        ON dzengi_closed_trades (timestamp);
+      CREATE INDEX IF NOT EXISTS dzengi_closed_trades_pos_idx
+        ON dzengi_closed_trades (position_id);
+    `);
+    dzengiClosedTradesTableEnsured = true;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function loadAllDzengiClosedTradesFromDb(): Promise<DzengiTradeExecutionLog[]> {
+  if (!isDatabaseConfigured()) return [];
+  const ready = await ensureDzengiClosedTradesTable();
+  if (!ready) return [];
+  try {
+    const rows = await db
+      .select()
+      .from(dzengiClosedTrades)
+      .orderBy(asc(dzengiClosedTrades.timestamp));
+
+    return rows.map((r) => ({
+      id: r.tradeKey,
+      timestamp: Number(r.timestamp),
+      symbol: r.symbol as CryptoSymbol,
+      dzengiSymbol: r.dzengiSymbol,
+      strategyId: r.strategyId as StrategyId,
+      signalType: r.signalType,
+      action: (r.action === 'PARTIAL_TP' ? 'PARTIAL_TP' : 'CLOSE') as 'CLOSE' | 'PARTIAL_TP',
+      side: 'CLOSE' as const,
+      marketMode: (r.marketMode === 'SPOT' ? 'SPOT' : 'LEVERAGE') as 'LEVERAGE' | 'SPOT',
+      leverage: Number(r.leverage) || 1,
+      maxUsdPercent: 0,
+      marginUsd: Number(r.marginUsd) || 0,
+      notionalUsd: Number(r.quantity || 0) * Number(r.exitPrice || r.entryPrice || 0),
+      quantity: Number(r.quantity) || 0,
+      price: r.exitPrice ?? r.entryPrice ?? 0,
+      entryPrice: typeof r.entryPrice === 'number' ? r.entryPrice : undefined,
+      exitPrice: typeof r.exitPrice === 'number' ? r.exitPrice : undefined,
+      priceChangePercent:
+        typeof r.priceChangePercent === 'number' ? r.priceChangePercent : undefined,
+      pnlPercent: typeof r.pnlPercent === 'number' ? r.pnlPercent : undefined,
+      pnlUsd: typeof r.pnlUsd === 'number' ? r.pnlUsd : undefined,
+      grossPnlUsd: typeof r.grossPnlUsd === 'number' ? r.grossPnlUsd : undefined,
+      feeUsd: typeof r.feeUsd === 'number' ? r.feeUsd : undefined,
+      exchangeSynced: Boolean(r.exchangeSynced),
+      orderId: r.positionId || undefined,
+      positionId: r.positionId || undefined,
+      status: (r.status === 'SIMULATED' ? 'SIMULATED' : 'EXECUTED') as 'EXECUTED' | 'SIMULATED',
+      message: '',
+    }));
+  } catch (error) {
+    console.error('Database query failed (loadAllDzengiClosedTradesFromDb):', error);
+    return [];
+  }
+}
+
+export async function upsertDzengiClosedTradesInDb(
+  items: DzengiTradeExecutionLog[]
+): Promise<number> {
+  if (!isDatabaseConfigured() || items.length === 0) return 0;
+  const ready = await ensureDzengiClosedTradesTable();
+  if (!ready) return 0;
+
+  // Дедуплицируем внутри батча по tradeKey (PostgreSQL ON CONFLICT не допускает дубли в одном INSERT)
+  const dedup = new Map<string, DzengiTradeExecutionLog>();
+  for (const item of items) {
+    if (item.action !== 'CLOSE' && item.action !== 'PARTIAL_TP') continue;
+    if (item.status !== 'EXECUTED' && item.status !== 'SIMULATED') continue;
+    if (!item.timestamp || item.timestamp <= 0) continue;
+    const key = makeDzengiClosedTradeKey(item);
+    dedup.set(key, item);
+  }
+  const values = Array.from(dedup.entries()).map(([tradeKey, item]) => ({
+    tradeKey,
+    positionId: item.positionId || item.orderId || null,
+    timestamp: Math.round(item.timestamp),
+    symbol: item.symbol,
+    dzengiSymbol: item.dzengiSymbol,
+    strategyId: item.strategyId,
+    action: item.action,
+    status: item.status,
+    signalType: item.signalType,
+    marketMode: item.marketMode || 'LEVERAGE',
+    leverage: Number.isFinite(item.leverage) ? item.leverage : 1,
+    quantity: Number.isFinite(item.quantity) ? item.quantity : 0,
+    marginUsd: Number.isFinite(item.marginUsd) ? item.marginUsd : 0,
+    entryPrice:
+      typeof item.entryPrice === 'number' && Number.isFinite(item.entryPrice) && item.entryPrice > 0
+        ? item.entryPrice
+        : null,
+    exitPrice:
+      typeof item.exitPrice === 'number' && Number.isFinite(item.exitPrice) && item.exitPrice > 0
+        ? item.exitPrice
+        : null,
+    priceChangePercent:
+      typeof item.priceChangePercent === 'number' && Number.isFinite(item.priceChangePercent)
+        ? item.priceChangePercent
+        : null,
+    pnlPercent:
+      typeof item.pnlPercent === 'number' && Number.isFinite(item.pnlPercent)
+        ? item.pnlPercent
+        : null,
+    pnlUsd:
+      typeof item.pnlUsd === 'number' && Number.isFinite(item.pnlUsd) ? item.pnlUsd : null,
+    grossPnlUsd:
+      typeof item.grossPnlUsd === 'number' && Number.isFinite(item.grossPnlUsd)
+        ? item.grossPnlUsd
+        : null,
+    feeUsd:
+      typeof item.feeUsd === 'number' && Number.isFinite(item.feeUsd) ? item.feeUsd : null,
+    exchangeSynced: Boolean(item.exchangeSynced),
+  }));
+
+  if (values.length === 0) return 0;
+
+  try {
+    const CHUNK = 50;
+    for (let i = 0; i < values.length; i += CHUNK) {
+      const slice = values.slice(i, i + CHUNK);
+      await db
+        .insert(dzengiClosedTrades)
+        .values(slice)
+        .onConflictDoUpdate({
+          target: dzengiClosedTrades.tradeKey,
+          set: {
+            timestamp: sql`EXCLUDED.timestamp`,
+            strategyId: sql`CASE WHEN ${dzengiClosedTrades.signalType} = 'Вручную / Биржа' AND EXCLUDED.signal_type <> 'Вручную / Биржа' THEN EXCLUDED.strategy_id ELSE ${dzengiClosedTrades.strategyId} END`,
+            signalType: sql`CASE WHEN ${dzengiClosedTrades.signalType} = 'Вручную / Биржа' AND EXCLUDED.signal_type <> 'Вручную / Биржа' THEN EXCLUDED.signal_type ELSE ${dzengiClosedTrades.signalType} END`,
+            leverage: sql`GREATEST(${dzengiClosedTrades.leverage}, EXCLUDED.leverage)`,
+            quantity: sql`COALESCE(NULLIF(EXCLUDED.quantity, 0), ${dzengiClosedTrades.quantity})`,
+            marginUsd: sql`COALESCE(NULLIF(EXCLUDED.margin_usd, 0), ${dzengiClosedTrades.marginUsd})`,
+            entryPrice: sql`COALESCE(EXCLUDED.entry_price, ${dzengiClosedTrades.entryPrice})`,
+            exitPrice: sql`COALESCE(EXCLUDED.exit_price, ${dzengiClosedTrades.exitPrice})`,
+            priceChangePercent: sql`COALESCE(EXCLUDED.price_change_percent, ${dzengiClosedTrades.priceChangePercent})`,
+            pnlPercent: sql`COALESCE(EXCLUDED.pnl_percent, ${dzengiClosedTrades.pnlPercent})`,
+            pnlUsd: sql`COALESCE(EXCLUDED.pnl_usd, ${dzengiClosedTrades.pnlUsd})`,
+            grossPnlUsd: sql`COALESCE(EXCLUDED.gross_pnl_usd, ${dzengiClosedTrades.grossPnlUsd})`,
+            feeUsd: sql`COALESCE(NULLIF(EXCLUDED.fee_usd, 0), ${dzengiClosedTrades.feeUsd})`,
+            exchangeSynced: sql`(${dzengiClosedTrades.exchangeSynced} OR EXCLUDED.exchange_synced)`,
+          },
+        });
+    }
+    return values.length;
+  } catch (error) {
+    console.error('Database query failed (upsertDzengiClosedTradesInDb):', error);
+    return 0;
   }
 }

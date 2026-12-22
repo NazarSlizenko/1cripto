@@ -382,7 +382,23 @@ export async function fetchDzengiOpenPositions(): Promise<DzengiOpenPosition[]> 
       const sym = String(p.symbol || '');
       const qtyAbs = Math.abs(qty);
       const openPx = parseFloat(p.openPrice ?? p.entryPrice ?? '0') || 0;
-      const levNum = p.leverage !== undefined ? Number(p.leverage) : undefined;
+      const rawLevVal = p.leverage ?? p.leverageValue;
+      const parsedLev =
+        typeof rawLevVal === 'number'
+          ? rawLevVal
+          : typeof rawLevVal === 'string'
+          ? parseFloat(rawLevVal.replace(/[^\d.]/g, ''))
+          : NaN;
+      const levNum = Number.isFinite(parsedLev) && parsedLev > 0 ? parsedLev : undefined;
+      const rawAccId = p.accountId ?? p.account_id;
+      const cleanAccId =
+        rawAccId !== undefined &&
+        rawAccId !== null &&
+        String(rawAccId).trim() !== '' &&
+        String(rawAccId).trim().toLowerCase() !== 'null' &&
+        String(rawAccId).trim().toLowerCase() !== 'undefined'
+          ? String(rawAccId).trim()
+          : undefined;
       const rawMargin = p.margin !== undefined ? parseFloat(p.margin) : undefined;
       const rawCost = p.cost !== undefined ? parseFloat(p.cost) : undefined;
       const estNotional = qtyAbs * openPx;
@@ -417,23 +433,52 @@ export async function fetchDzengiOpenPositions(): Promise<DzengiOpenPosition[]> 
         stopLoss: p.stopLoss !== undefined && p.stopLoss !== null ? parseFloat(p.stopLoss) : null,
         takeProfit:
           p.takeProfit !== undefined && p.takeProfit !== null ? parseFloat(p.takeProfit) : null,
-        accountId: p.accountId ? String(p.accountId) : undefined,
+        accountId: cleanAccId,
         openTimestamp: p.openTimestamp ? Number(p.openTimestamp) : undefined,
       };
     });
 }
 
+function normalizeDzengiAccountId(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const s = String(raw).trim();
+  if (!s || s.toLowerCase() === 'null' || s.toLowerCase() === 'undefined') return undefined;
+  return s;
+}
+
 export async function closeDzengiPositionById(
-  positionId: string
+  positionId: string,
+  accountId?: string
 ): Promise<{ ok: boolean; result?: any; error?: string }> {
   try {
     if (!positionId || positionId.trim().length === 0) {
       return { ok: false, error: 'Не указан positionId для закрытия' };
     }
-    const result = await dzengiSignedRequest<any>('POST', '/api/v2/closeTradingPosition', {
-      positionId: positionId.trim(),
-    });
-    return { ok: true, result };
+    const cleanId = positionId.trim();
+    const cleanAcc = normalizeDzengiAccountId(accountId);
+    const params: Record<string, string | number | boolean | undefined> = {
+      positionId: cleanId,
+      ...(cleanAcc ? { accountId: cleanAcc } : {}),
+    };
+    try {
+      const result = await dzengiSignedRequest<any>('POST', '/api/v2/closeTradingPosition', params);
+      return { ok: true, result };
+    } catch (firstErr: any) {
+      const msg = String(firstErr?.message || '').toLowerCase();
+      if (!cleanAcc && msg.includes('can not find account')) {
+        const accSummary = await fetchDzengiAccountSummary().catch(() => null);
+        const fallbackAcc = normalizeDzengiAccountId(accSummary?.leverageAccountId);
+        if (fallbackAcc) {
+          const retryResult = await dzengiSignedRequest<any>(
+            'POST',
+            '/api/v2/closeTradingPosition',
+            { positionId: cleanId, accountId: fallbackAcc }
+          );
+          return { ok: true, result: retryResult };
+        }
+      }
+      throw firstErr;
+    }
   } catch (err: any) {
     return { ok: false, error: err?.message || 'Ошибка закрытия позиции на Dzengi' };
   }
@@ -1281,9 +1326,20 @@ export async function fetchDzengiClosedHistory(
 ): Promise<DzengiClosedHistoryItem[]> {
   if (!isDzengiTradingConfigured().configured) return [];
   try {
-    const raw = await dzengiSignedRequest<any>('GET', '/api/v2/tradingPositionsHistory', {
-      limit,
-    });
+    let raw: any;
+    try {
+      raw = await dzengiSignedRequest<any>('GET', '/api/v2/tradingPositionsHistory', {
+        limit,
+      });
+    } catch (firstErr) {
+      if (limit > 100) {
+        raw = await dzengiSignedRequest<any>('GET', '/api/v2/tradingPositionsHistory', {
+          limit: 100,
+        });
+      } else {
+        throw firstErr;
+      }
+    }
     const list: any[] = Array.isArray(raw?.history)
       ? raw.history
       : Array.isArray(raw?.positions)
@@ -1812,7 +1868,7 @@ export async function closeMatchingDzengiPositions(params: {
     for (const pos of matching) {
       params.onClosedPositionId?.(pos.positionId);
       const startedAt = Date.now();
-      const closed = await closeDzengiPositionById(pos.positionId);
+      const closed = await closeDzengiPositionById(pos.positionId, pos.accountId);
       let closePrice = pos.currentPrice || params.currentPrice || pos.openPrice;
       let realizedProfit = pos.unrealizedPnl;
       let grossProfit: number | undefined;
@@ -2049,7 +2105,10 @@ export async function moveDzengiPositionToBreakeven(
     signalType,
     action: 'BREAKEVEN' as const,
     side: pos.side === 'LONG' ? ('BUY' as const) : ('SELL' as const),
-    marketMode: lev > 1 ? ('LEVERAGE' as const) : ('SPOT' as const),
+    marketMode:
+      lev > 1 || pos.symbol.toUpperCase().includes('_LEVERAGE')
+        ? ('LEVERAGE' as const)
+        : ('SPOT' as const),
     leverage: lev,
     maxUsdPercent: 0,
     marginUsd: pos.marginUsd || 0,
@@ -2273,6 +2332,12 @@ export async function partialCloseDzengiPosition(
       ? `, ${outcome.pnlUsd >= 0 ? '+' : ''}$${outcome.pnlUsd.toFixed(2)}`
       : '';
 
+  const isLeveragePos =
+    lev > 1 ||
+    pos.symbol.toUpperCase().includes('_LEVERAGE') ||
+    symRule?.marketType === 'LEVERAGE' ||
+    Boolean(normalizeDzengiAccountId(pos.accountId));
+
   const baseLog = {
     id: `dz-ptp-${now}-${pos.positionId || appSymbol}`,
     timestamp: now,
@@ -2282,7 +2347,7 @@ export async function partialCloseDzengiPosition(
     signalType,
     action: 'PARTIAL_TP' as const,
     side: 'CLOSE' as const,
-    marketMode: lev > 1 ? ('LEVERAGE' as const) : ('SPOT' as const),
+    marketMode: isLeveragePos ? ('LEVERAGE' as const) : ('SPOT' as const),
     leverage: lev,
     maxUsdPercent: pct,
     marginUsd: closedMarginUsd,
@@ -2319,14 +2384,45 @@ export async function partialCloseDzengiPosition(
     return {};
   }
 
+  const posAccountId = normalizeDzengiAccountId(pos.accountId);
+  let attemptedEndpoint = isLeveragePos ? '/api/v2/closeTradingPosition' : '/api/v2/order';
+  let hadAccountId = Boolean(posAccountId);
+
   try {
     const qtyStr = formatPlainDecimal(closeQty, qtyDec);
-    if (lev > 1) {
+    if (isLeveragePos) {
       const startedAt = Date.now();
-      const result = await dzengiSignedRequest<any>('POST', '/api/v2/closeTradingPosition', {
+      const closeParams: Record<string, string | number | boolean | undefined> = {
         positionId: pos.positionId,
         quantity: qtyStr,
-      });
+        ...(posAccountId ? { accountId: posAccountId } : {}),
+      };
+      let result: any;
+      try {
+        result = await dzengiSignedRequest<any>(
+          'POST',
+          '/api/v2/closeTradingPosition',
+          closeParams
+        );
+      } catch (firstErr: any) {
+        const errMsg = String(firstErr?.message || '').toLowerCase();
+        if (!posAccountId && errMsg.includes('can not find account')) {
+          const accSummary = await fetchDzengiAccountSummary().catch(() => null);
+          const fallbackAcc = normalizeDzengiAccountId(accSummary?.leverageAccountId);
+          if (fallbackAcc) {
+            hadAccountId = true;
+            result = await dzengiSignedRequest<any>(
+              'POST',
+              '/api/v2/closeTradingPosition',
+              { ...closeParams, accountId: fallbackAcc }
+            );
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
 
       const [afterPositions, fillSummary] = await Promise.all([
         fetchDzengiOpenPositions().catch(() => null),
@@ -2488,6 +2584,15 @@ export async function partialCloseDzengiPosition(
       },
     };
   } catch (err: any) {
+    console.warn('[DzengiPartialClose] failed', {
+      symbol: pos.symbol,
+      positionId: pos.positionId,
+      leverage: pos.leverage,
+      isLeveragePos,
+      endpoint: attemptedEndpoint,
+      hadAccountId,
+      error: err?.message,
+    });
     return {
       executed: false,
       log: {
