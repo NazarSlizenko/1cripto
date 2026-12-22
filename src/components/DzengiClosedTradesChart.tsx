@@ -40,7 +40,9 @@ interface NormalizedClosedTrade {
   pnlPercent: number;
   pnlUsd: number;
   hasUsd: boolean;
-  isWin: boolean;
+  feeUsd?: number;
+  exchangeSynced?: boolean;
+  isExternal: boolean;
 }
 
 function formatSignedUsd(val: number): string {
@@ -68,13 +70,27 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       if (filterMode === 'live' && log.status !== 'EXECUTED') continue;
       if (filterMode === 'sim' && log.status !== 'SIMULATED') continue;
 
-      const hasPct = typeof log.pnlPercent === 'number' && Number.isFinite(log.pnlPercent);
+      let hasPct = typeof log.pnlPercent === 'number' && Number.isFinite(log.pnlPercent);
       const hasUsd = typeof log.pnlUsd === 'number' && Number.isFinite(log.pnlUsd);
+      let pnlPercent = hasPct ? log.pnlPercent! : 0;
+
+      // Резервный расчёт % если старая запись содержит только цены входа и выхода
+      if (
+        !hasPct &&
+        !hasUsd &&
+        typeof log.entryPrice === 'number' &&
+        log.entryPrice > 0 &&
+        typeof log.exitPrice === 'number' &&
+        log.exitPrice > 0
+      ) {
+        const move = ((log.exitPrice - log.entryPrice) / log.entryPrice) * 100;
+        pnlPercent = move * Math.max(1, log.leverage || 1);
+        hasPct = true;
+      }
+
       if (!hasPct && !hasUsd) continue;
 
-      const pnlPercent = hasPct ? log.pnlPercent! : 0;
       const pnlUsd = hasUsd ? log.pnlUsd! : 0;
-      const isWin = hasUsd ? pnlUsd > 0 : pnlPercent > 0;
 
       items.push({
         id: log.id,
@@ -91,7 +107,12 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
         pnlPercent,
         pnlUsd,
         hasUsd,
-        isWin,
+        feeUsd:
+          typeof log.feeUsd === 'number' && Number.isFinite(log.feeUsd) && log.feeUsd > 0
+            ? log.feeUsd
+            : undefined,
+        exchangeSynced: Boolean(log.exchangeSynced),
+        isExternal: log.signalType === 'Вручную / Биржа',
       });
     }
     return items.sort((a, b) => a.timestamp - b.timestamp);
@@ -107,15 +128,19 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
   const stats = useMemo(() => {
     const valOf = (t: NormalizedClosedTrade) =>
       effectiveUnit === 'usd' ? t.pnlUsd : t.pnlPercent;
+    const beEpsilon = effectiveUnit === 'usd' ? 0.005 : 0.01;
+    const isBeVal = (v: number) => Math.abs(v) < beEpsilon;
 
     const total = closedTradesAsc.length;
-    const wins = closedTradesAsc.filter((t) => valOf(t) > 0);
-    const losses = closedTradesAsc.filter((t) => valOf(t) < 0);
+    const wins = closedTradesAsc.filter((t) => valOf(t) >= beEpsilon);
+    const losses = closedTradesAsc.filter((t) => valOf(t) <= -beEpsilon);
+    const breakevens = closedTradesAsc.filter((t) => isBeVal(valOf(t)));
     const grossProfit = wins.reduce((acc, t) => acc + valOf(t), 0);
     const grossLoss = Math.abs(losses.reduce((acc, t) => acc + valOf(t), 0));
     const totalPnl = closedTradesAsc.reduce((acc, t) => acc + valOf(t), 0);
     const totalPnlUsd = closedTradesAsc.reduce((acc, t) => acc + t.pnlUsd, 0);
     const totalPnlPct = closedTradesAsc.reduce((acc, t) => acc + t.pnlPercent, 0);
+    const totalFeeUsd = closedTradesAsc.reduce((acc, t) => acc + (t.feeUsd ?? 0), 0);
 
     const winRate = total > 0 ? (wins.length / total) * 100 : 0;
     const profitFactor =
@@ -166,6 +191,8 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       total,
       winningCount: wins.length,
       losingCount: losses.length,
+      breakevenCount: breakevens.length,
+      beEpsilon,
       winRate,
       profitFactor,
       avgWin,
@@ -175,6 +202,7 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       totalPnl,
       totalPnlUsd,
       totalPnlPct,
+      totalFeeUsd,
       points,
     };
   }, [closedTradesAsc, effectiveUnit]);
@@ -278,11 +306,16 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                       {activePoint.p.trade.baseAsset}
                     </span>
                     {' · '}
-                    <span className="text-sky-300">
-                      {STRATEGY_SHORT[activePoint.p.trade.strategyId]}
+                    <span className={activePoint.p.trade.isExternal ? 'text-slate-300' : 'text-sky-300'}>
+                      {activePoint.p.trade.isExternal
+                        ? 'Вручную'
+                        : STRATEGY_SHORT[activePoint.p.trade.strategyId]}
                     </span>
                     {activePoint.p.trade.action === 'PARTIAL_TP' && (
                       <span className="text-emerald-300 ml-1.5">Част. TP</span>
+                    )}
+                    {Math.abs(activePoint.p.tradeVal) < stats.beEpsilon && (
+                      <span className="text-slate-400 ml-1.5">Б/У</span>
                     )}
                     <span className="text-slate-500 ml-1.5">
                       ({activePoint.p.trade.status === 'EXECUTED' ? 'Live' : 'Сим.'})
@@ -294,10 +327,20 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                 {activePoint.p.trade && (
                   <span
                     className={
-                      activePoint.p.tradeVal >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      Math.abs(activePoint.p.tradeVal) < stats.beEpsilon
+                        ? 'text-slate-300'
+                        : activePoint.p.tradeVal > 0
+                        ? 'text-emerald-400'
+                        : 'text-rose-400'
                     }
                   >
-                    Сделка: {fmtVal(activePoint.p.tradeVal)}
+                    Сделка: {Math.abs(activePoint.p.tradeVal) < stats.beEpsilon ? 'Б/У ' : ''}
+                    {fmtVal(activePoint.p.tradeVal)}
+                    {activePoint.p.trade.feeUsd && activePoint.p.trade.feeUsd > 0 ? (
+                      <span className="text-amber-300/90 ml-1.5 font-normal">
+                        (ком. -${activePoint.p.trade.feeUsd.toFixed(2)})
+                      </span>
+                    ) : null}
                   </span>
                 )}
                 <span
@@ -408,7 +451,8 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
             if (c.i === 0) return null;
             const isActive = activeIdx === c.i;
             const isPartial = c.p.trade?.action === 'PARTIAL_TP';
-            const dotColor = c.p.tradeVal >= 0 ? '#34d399' : '#fb7185';
+            const isBe = Math.abs(c.p.tradeVal) < stats.beEpsilon;
+            const dotColor = isBe ? '#94a3b8' : c.p.tradeVal > 0 ? '#34d399' : '#fb7185';
             return (
               <circle
                 key={c.i}
@@ -469,7 +513,12 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
             Закрытые сделки Dzengi · Доходность
           </h3>
           <div className="text-[11px] text-slate-400 mt-0.5">
-            Реальные: {liveCount} · Симуляция: {simCount} (включая частичную фиксацию прибыли)
+            Реальные: {liveCount} · Симуляция: {simCount}
+            {stats.totalFeeUsd > 0 ? (
+              <span className="text-amber-300/90 font-mono tabular-nums ml-2">
+                · Комиссии: -${stats.totalFeeUsd.toFixed(2)}
+              </span>
+            ) : null}
           </div>
         </div>
 
@@ -531,12 +580,16 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
           <div className="text-sm font-mono tabular-nums font-semibold text-white mt-0.5">
             {stats.winningCount} / {stats.total}
             <span className="text-[10px] text-slate-500 font-normal ml-1.5">
-              (убыт. {stats.losingCount})
+              (убыт. {stats.losingCount}
+              {stats.breakevenCount > 0 ? ` · б/у ${stats.breakevenCount}` : ''})
             </span>
           </div>
         </div>
 
-        <div className="bg-[#0B0E14] px-3.5 py-2.5">
+        <div
+          className="bg-[#0B0E14] px-3.5 py-2.5"
+          title="Прибыльные сделки / все закрытые сделки (включая закрытия в безубыток 0)"
+        >
           <div className="text-[10px] text-slate-500">Винрейт</div>
           <div
             className={`text-sm font-mono tabular-nums font-semibold mt-0.5 ${
@@ -631,22 +684,35 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       {/* Equity Curve Chart */}
       <div className="p-4">{renderEquitySvg()}</div>
 
-      {/* Recent Closed Trades List */}
+      {/* Recent Closed Trades List (latest 50 records) */}
       {closedTradesAsc.length > 0 && (
-        <div className="border-t border-white/[0.06] overflow-x-auto max-h-[240px] overflow-y-auto">
-          <table className="w-full text-[11px] font-mono tabular-nums">
-            <thead className="sticky top-0 bg-[#10141C] text-slate-500 font-sans text-[10px] border-b border-white/[0.06]">
-              <tr>
-                <th className="text-left px-3 py-2 font-medium">Время</th>
-                <th className="text-left px-3 py-2 font-medium">Инструмент</th>
-                <th className="text-left px-3 py-2 font-medium">Тип</th>
-                <th className="text-right px-3 py-2 font-medium">Вход → Выход</th>
-                <th className="text-right px-3 py-2 font-medium">PnL %</th>
-                <th className="text-right px-3 py-2 font-medium">PnL $</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-white/[0.04]">
-              {[...closedTradesAsc].reverse().map((t) => (
+        <div className="border-t border-white/[0.06]">
+          <div className="px-3.5 py-1.5 bg-[#0D1118] border-b border-white/[0.04] flex items-center justify-between text-[10px] text-slate-500">
+            <span>Последние закрытые сделки</span>
+            <span className="font-mono tabular-nums">
+              {closedTradesAsc.length > 50
+                ? `50 из ${closedTradesAsc.length}`
+                : `${closedTradesAsc.length}`}
+            </span>
+          </div>
+          <div className="overflow-x-auto max-h-[320px] overflow-y-auto">
+            <table className="w-full text-[11px] font-mono tabular-nums">
+              <thead className="sticky top-0 bg-[#10141C] text-slate-500 font-sans text-[10px] border-b border-white/[0.06]">
+                <tr>
+                  <th className="text-left px-3 py-2 font-medium">Время</th>
+                  <th className="text-left px-3 py-2 font-medium">Инструмент</th>
+                  <th className="text-left px-3 py-2 font-medium">Тип</th>
+                  <th className="text-right px-3 py-2 font-medium">Вход → Выход</th>
+                  <th className="text-right px-3 py-2 font-medium">Ком.</th>
+                  <th className="text-right px-3 py-2 font-medium">PnL %</th>
+                  <th className="text-right px-3 py-2 font-medium">PnL $</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-white/[0.04]">
+                {[...closedTradesAsc].slice(-50).reverse().map((t) => {
+                  const tradeVal = effectiveUnit === 'usd' ? t.pnlUsd : t.pnlPercent;
+                  const isBe = Math.abs(tradeVal) < stats.beEpsilon;
+                  return (
                 <tr key={t.id} className="hover:bg-white/[0.02]">
                   <td className="px-3 py-2 text-slate-400 whitespace-nowrap">
                     {new Date(t.timestamp).toLocaleString('ru-RU', {
@@ -658,8 +724,12 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap font-sans">
                     <span className="text-white font-semibold">{t.baseAsset}</span>
-                    <span className="text-sky-300 text-[10px] ml-1.5">
-                      {STRATEGY_SHORT[t.strategyId]}
+                    <span
+                      className={`text-[10px] ml-1.5 ${
+                        t.isExternal ? 'text-slate-400' : 'text-sky-300'
+                      }`}
+                    >
+                      {t.isExternal ? 'Вручную' : STRATEGY_SHORT[t.strategyId]}
                     </span>
                     <span className="text-amber-300/90 text-[10px] ml-1 font-mono">
                       {t.leverage > 1 ? `${t.leverage}x` : 'Спот'}
@@ -668,6 +738,8 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                   <td className="px-3 py-2 whitespace-nowrap font-sans">
                     {t.action === 'PARTIAL_TP' ? (
                       <span className="text-emerald-300 font-medium">Част. TP</span>
+                    ) : isBe ? (
+                      <span className="text-slate-300 font-medium">Б/У</span>
                     ) : (
                       <span className="text-slate-300">Закрытие</span>
                     )}
@@ -675,32 +747,57 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                       {t.status === 'EXECUTED' ? 'Live' : 'Сим.'}
                     </span>
                   </td>
-                  <td className="px-3 py-2 text-right text-slate-400 whitespace-nowrap">
-                    {t.entryPrice && t.exitPrice
-                      ? `$${formatCryptoPrice(t.entryPrice, t.symbol)} → $${formatCryptoPrice(
-                          t.exitPrice,
-                          t.symbol
-                        )}`
-                      : '—'}
+                  <td
+                    className="px-3 py-2 text-right text-slate-400 whitespace-nowrap"
+                    title={
+                      t.exchangeSynced
+                        ? 'Цена выхода сверена с историей/исполнением Dzengi'
+                        : 'Расчётная цена на момент сигнала/закрытия'
+                    }
+                  >
+                    {t.entryPrice && t.exitPrice ? (
+                      <>
+                        ${formatCryptoPrice(t.entryPrice, t.symbol)} → $
+                        {formatCryptoPrice(t.exitPrice, t.symbol)}
+                        {t.exchangeSynced && (
+                          <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400/80 ml-1.5 align-middle" />
+                        )}
+                      </>
+                    ) : (
+                      '—'
+                    )}
+                  </td>
+                  <td className="px-3 py-2 text-right text-amber-300/80 whitespace-nowrap">
+                    {t.feeUsd && t.feeUsd > 0 ? `-$${t.feeUsd.toFixed(2)}` : '—'}
                   </td>
                   <td
                     className={`px-3 py-2 text-right font-semibold whitespace-nowrap ${
-                      t.pnlPercent >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      Math.abs(t.pnlPercent) < 0.01
+                        ? 'text-slate-400'
+                        : t.pnlPercent > 0
+                        ? 'text-emerald-400'
+                        : 'text-rose-400'
                     }`}
                   >
                     {formatSignedPct(t.pnlPercent)}
                   </td>
                   <td
                     className={`px-3 py-2 text-right font-semibold whitespace-nowrap ${
-                      t.pnlUsd >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      Math.abs(t.pnlUsd) < 0.005
+                        ? 'text-slate-400'
+                        : t.pnlUsd > 0
+                        ? 'text-emerald-400'
+                        : 'text-rose-400'
                     }`}
                   >
                     {t.hasUsd ? formatSignedUsd(t.pnlUsd) : '—'}
                   </td>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+                );
+              })}
+              </tbody>
+            </table>
+          </div>
         </div>
       )}
     </div>

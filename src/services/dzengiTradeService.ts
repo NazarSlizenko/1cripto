@@ -13,6 +13,7 @@ import {
   DzengiBalanceInfo,
   DzengiMarketMode,
   DzengiOpenPosition,
+  DzengiPartialTpMode,
   DzengiStrategyPositionRecord,
   DzengiTradeExecutionLog,
   DzengiTradeRule,
@@ -913,14 +914,345 @@ export async function executeDzengiTradeOrder(
 export interface DzengiClosedHistoryItem {
   positionId: string;
   symbol: string;
+  appSymbol?: CryptoSymbol;
+  side: 'LONG' | 'SHORT';
+  quantity: number;
+  leverage?: number;
+  marginUsd?: number;
   openPrice?: number;
   closePrice?: number;
   profit?: number;
+  grossProfit?: number;
+  feeUsd?: number;
+  swapUsd?: number;
+  closeOrderId?: string;
+  openTimestamp?: number;
   closeTimestamp?: number;
 }
 
+function toFiniteNumber(val: any): number | undefined {
+  if (val === undefined || val === null || val === '') return undefined;
+  const n = typeof val === 'number' ? val : parseFloat(String(val));
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function extractFeeAndNetProfit(params: {
+  raw: any;
+  openPrice?: number;
+  closePrice?: number;
+  quantity?: number;
+  side: 'LONG' | 'SHORT';
+  extraFeeUsd?: number;
+}): {
+  profit?: number;
+  grossProfit?: number;
+  feeUsd?: number;
+  swapUsd?: number;
+} {
+  const h = params.raw || {};
+  const singleFeeRaw =
+    toFiniteNumber(h.totalFee) ??
+    toFiniteNumber(h.fee) ??
+    toFiniteNumber(h.commission) ??
+    toFiniteNumber(h.feeAmount);
+  const openFeeRaw = toFiniteNumber(h.openFee) ?? toFiniteNumber(h.openCommission);
+  const closeFeeRaw = toFiniteNumber(h.closeFee) ?? toFiniteNumber(h.closeCommission);
+  const swapRaw =
+    toFiniteNumber(h.swap) ??
+    toFiniteNumber(h.fundingFee) ??
+    toFiniteNumber(h.overnightFee);
+
+  let rawFeeUsd: number | undefined;
+  if (openFeeRaw !== undefined || closeFeeRaw !== undefined) {
+    rawFeeUsd = Math.abs(openFeeRaw ?? 0) + Math.abs(closeFeeRaw ?? 0);
+  } else if (singleFeeRaw !== undefined) {
+    rawFeeUsd = Math.abs(singleFeeRaw);
+  }
+  if (rawFeeUsd === undefined && typeof params.extraFeeUsd === 'number' && params.extraFeeUsd > 0) {
+    rawFeeUsd = params.extraFeeUsd;
+  } else if (
+    rawFeeUsd !== undefined &&
+    rawFeeUsd === 0 &&
+    typeof params.extraFeeUsd === 'number' &&
+    params.extraFeeUsd > 0
+  ) {
+    rawFeeUsd = params.extraFeeUsd;
+  }
+
+  const swapCost = swapRaw !== undefined && swapRaw < 0 ? Math.abs(swapRaw) : 0;
+  const totalFeeUsd =
+    rawFeeUsd !== undefined || swapCost > 0
+      ? Number(((rawFeeUsd ?? 0) + swapCost).toFixed(4))
+      : undefined;
+
+  const explicitNetProfit = toFiniteNumber(h.netProfit);
+  const rawProfit =
+    explicitNetProfit ??
+    toFiniteNumber(h.rpl) ??
+    toFiniteNumber(h.realizedProfit) ??
+    toFiniteNumber(h.realizedPnl) ??
+    toFiniteNumber(h.closeProfit) ??
+    toFiniteNumber(h.profit);
+
+  const hasPriceInputs =
+    typeof params.openPrice === 'number' &&
+    params.openPrice > 0 &&
+    typeof params.closePrice === 'number' &&
+    params.closePrice > 0 &&
+    typeof params.quantity === 'number' &&
+    params.quantity > 0;
+  const grossFromPrice = hasPriceInputs
+    ? (params.closePrice! - params.openPrice!) *
+      params.quantity! *
+      (params.side === 'SHORT' ? -1 : 1)
+    : undefined;
+
+  let profit = rawProfit;
+  let grossProfit: number | undefined;
+  const feeForCheck = totalFeeUsd ?? 0;
+
+  if (explicitNetProfit !== undefined) {
+    profit = explicitNetProfit;
+    grossProfit = feeForCheck > 0 ? explicitNetProfit + feeForCheck : explicitNetProfit;
+  } else if (rawProfit !== undefined) {
+    if (feeForCheck > 0 && grossFromPrice !== undefined) {
+      const diff = grossFromPrice - rawProfit;
+      // Если rpl уже меньше ценового PnL примерно на размер комиссии — не вычитаем дважды
+      if (diff >= feeForCheck * 0.45) {
+        profit = rawProfit;
+        grossProfit = rawProfit + feeForCheck;
+      } else if (Math.abs(diff) <= Math.max(0.05, Math.abs(grossFromPrice) * 0.05)) {
+        // rpl совпадает с грязным PnL по ценам — комиссия ещё не вычтена
+        grossProfit = rawProfit;
+        profit = rawProfit - feeForCheck;
+      } else {
+        profit = rawProfit;
+        grossProfit = rawProfit + feeForCheck;
+      }
+    } else if (feeForCheck > 0) {
+      profit = rawProfit;
+      grossProfit = rawProfit + feeForCheck;
+    } else {
+      profit = rawProfit;
+      grossProfit = rawProfit;
+    }
+  } else if (grossFromPrice !== undefined) {
+    grossProfit = grossFromPrice;
+    profit = feeForCheck > 0 ? grossFromPrice - feeForCheck : grossFromPrice;
+  }
+
+  return {
+    profit,
+    grossProfit,
+    feeUsd: totalFeeUsd !== undefined && totalFeeUsd > 0 ? totalFeeUsd : undefined,
+    swapUsd: swapRaw,
+  };
+}
+
+export async function fetchDzengiTradeFillSummary(
+  dzengiSymbol: string,
+  opts?: {
+    orderId?: string;
+    afterTimestamp?: number;
+    limit?: number;
+  }
+): Promise<{
+  avgPrice?: number;
+  totalQty?: number;
+  commissionUsd?: number;
+  tradeCount: number;
+} | null> {
+  if (!isDzengiTradingConfigured().configured || !dzengiSymbol) return null;
+  try {
+    const raw = await dzengiSignedRequest<any>('GET', '/api/v2/myTrades', {
+      symbol: dzengiSymbol,
+      limit: Math.max(10, Math.min(100, opts?.limit ?? 30)),
+    });
+    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.trades) ? raw.trades : [];
+    if (list.length === 0) return null;
+
+    const targetOrderId = opts?.orderId ? String(opts.orderId).trim() : '';
+    const afterTs = opts?.afterTimestamp ?? 0;
+
+    let matched = targetOrderId
+      ? list.filter(
+          (t: any) =>
+            String(t.orderId ?? '') === targetOrderId ||
+            String(t.positionId ?? '') === targetOrderId
+        )
+      : [];
+    if (matched.length === 0 && afterTs > 0) {
+      matched = list.filter((t: any) => {
+        const ts = Number(t.time ?? t.timestamp ?? 0);
+        return ts >= afterTs - 15000;
+      });
+    }
+    if (matched.length === 0) return null;
+
+    let sumQty = 0;
+    let sumQuote = 0;
+    let sumCommUsd = 0;
+    let hasComm = false;
+
+    for (const t of matched) {
+      const px = toFiniteNumber(t.price) ?? 0;
+      const qty = Math.abs(toFiniteNumber(t.qty ?? t.quantity) ?? 0);
+      if (px > 0 && qty > 0) {
+        sumQty += qty;
+        sumQuote += px * qty;
+      }
+      const comm = toFiniteNumber(t.commission ?? t.fee);
+      if (comm !== undefined && comm !== 0) {
+        const asset = String(t.commissionAsset ?? t.feeAsset ?? 'USD').toUpperCase();
+        if (asset.includes('USD') || asset === 'USDT' || asset === 'USDC' || asset === '') {
+          sumCommUsd += Math.abs(comm);
+          hasComm = true;
+        } else if (px > 0) {
+          // Если комиссия списана в базовом активе, переводим по цене исполнения
+          sumCommUsd += Math.abs(comm) * px;
+          hasComm = true;
+        }
+      }
+    }
+
+    return {
+      avgPrice: sumQty > 0 ? sumQuote / sumQty : undefined,
+      totalQty: sumQty > 0 ? sumQty : undefined,
+      commissionUsd: hasComm ? Number(sumCommUsd.toFixed(4)) : undefined,
+      tradeCount: matched.length,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function resolveDzengiCloseSettlement(params: {
+  positionId: string;
+  symbol: string;
+  side: 'LONG' | 'SHORT';
+  openPrice: number;
+  quantity: number;
+  orderRes?: any;
+  fallbackClosePrice: number;
+  fallbackProfit?: number;
+  startedAt?: number;
+  waitForSettlement?: boolean;
+}): Promise<{
+  closePrice: number;
+  realizedProfit?: number;
+  grossProfit?: number;
+  feeUsd?: number;
+  exchangeSynced: boolean;
+}> {
+  const resData = params.orderRes || {};
+  const directClosePx =
+    toFiniteNumber(resData.closePrice) ??
+    toFiniteNumber(resData.closedPrice) ??
+    toFiniteNumber(resData.avgClosePrice) ??
+    toFiniteNumber(resData.avgPrice) ??
+    toFiniteNumber(resData.execPrice) ??
+    toFiniteNumber(resData.executionPrice) ??
+    toFiniteNumber(resData.price);
+  const resOrderId = String(resData.orderId ?? resData.id ?? '').trim() || undefined;
+
+  let closePrice = directClosePx && directClosePx > 0 ? directClosePx : undefined;
+  let histItem: DzengiClosedHistoryItem | undefined;
+
+  const lookupHistory = async () => {
+    const history = await fetchDzengiClosedHistory(15).catch(() => []);
+    return history.find((h) => h.positionId === params.positionId);
+  };
+
+  if (params.positionId && isDzengiTradingConfigured().configured) {
+    histItem = await lookupHistory();
+    if (!histItem && params.waitForSettlement) {
+      await new Promise((r) => setTimeout(r, 900));
+      histItem = await lookupHistory();
+    }
+  }
+
+  let fillSummary: Awaited<ReturnType<typeof fetchDzengiTradeFillSummary>> = null;
+  if (
+    isDzengiTradingConfigured().configured &&
+    (!closePrice || !histItem?.feeUsd)
+  ) {
+    fillSummary = await fetchDzengiTradeFillSummary(params.symbol, {
+      orderId: histItem?.closeOrderId || resOrderId,
+      afterTimestamp: params.startedAt ?? Date.now() - 10000,
+    });
+  }
+
+  if (histItem?.closePrice && histItem.closePrice > 0) {
+    closePrice = histItem.closePrice;
+  } else if (!closePrice && fillSummary?.avgPrice && fillSummary.avgPrice > 0) {
+    closePrice = fillSummary.avgPrice;
+  }
+
+  const finalClosePrice =
+    closePrice && closePrice > 0 ? closePrice : params.fallbackClosePrice;
+
+  const directParsed = extractFeeAndNetProfit({
+    raw: resData,
+    openPrice: params.openPrice,
+    closePrice: finalClosePrice,
+    quantity: params.quantity,
+    side: params.side,
+    extraFeeUsd: fillSummary?.commissionUsd,
+  });
+
+  const feeUsd =
+    histItem?.feeUsd ??
+    directParsed.feeUsd ??
+    (fillSummary?.commissionUsd && fillSummary.commissionUsd > 0
+      ? fillSummary.commissionUsd
+      : undefined);
+
+  let realizedProfit = histItem?.profit ?? directParsed.profit ?? params.fallbackProfit;
+  let grossProfit = histItem?.grossProfit ?? directParsed.grossProfit;
+
+  // Если histItem вернул чистый profit, но без feeUsd, а myTrades дал комиссию
+  if (
+    histItem &&
+    !histItem.feeUsd &&
+    fillSummary?.commissionUsd &&
+    fillSummary.commissionUsd > 0 &&
+    typeof realizedProfit === 'number'
+  ) {
+    const grossFromPrice =
+      params.openPrice > 0 && finalClosePrice > 0 && params.quantity > 0
+        ? (finalClosePrice - params.openPrice) *
+          params.quantity *
+          (params.side === 'SHORT' ? -1 : 1)
+        : undefined;
+    if (
+      grossFromPrice !== undefined &&
+      Math.abs(grossFromPrice - realizedProfit) <=
+        Math.max(0.05, Math.abs(grossFromPrice) * 0.05)
+    ) {
+      grossProfit = realizedProfit;
+      realizedProfit = realizedProfit - fillSummary.commissionUsd;
+    } else if (grossProfit === undefined) {
+      grossProfit = realizedProfit + fillSummary.commissionUsd;
+    }
+  }
+
+  const exchangeSynced = Boolean(
+    (histItem && (histItem.closePrice || typeof histItem.profit === 'number')) ||
+      (directClosePx && directClosePx > 0) ||
+      (fillSummary && fillSummary.avgPrice && fillSummary.avgPrice > 0)
+  );
+
+  return {
+    closePrice: finalClosePrice,
+    realizedProfit,
+    grossProfit,
+    feeUsd,
+    exchangeSynced,
+  };
+}
+
 export async function fetchDzengiClosedHistory(
-  limit: number = 25
+  limit: number = 100
 ): Promise<DzengiClosedHistoryItem[]> {
   if (!isDzengiTradingConfigured().configured) return [];
   try {
@@ -935,34 +1267,159 @@ export async function fetchDzengiClosedHistory(
       ? raw
       : [];
 
-    return list.map((h: any) => ({
-      positionId: String(h.positionId ?? h.id ?? ''),
-      symbol: String(h.symbol || ''),
-      openPrice:
-        h.openPrice !== undefined ? parseFloat(h.openPrice) : undefined,
-      closePrice:
-        h.closePrice !== undefined
-          ? parseFloat(h.closePrice)
-          : h.price !== undefined
-          ? parseFloat(h.price)
-          : undefined,
-      profit:
-        h.rpl !== undefined
-          ? parseFloat(h.rpl)
-          : h.profit !== undefined
-          ? parseFloat(h.profit)
-          : h.realizedProfit !== undefined
-          ? parseFloat(h.realizedProfit)
-          : undefined,
-      closeTimestamp: h.closeTimestamp
-        ? Number(h.closeTimestamp)
-        : h.timestamp
-        ? Number(h.timestamp)
-        : undefined,
-    }));
+    return list
+      .map((h: any): DzengiClosedHistoryItem => {
+        const sym = String(h.symbol || '');
+        const rawQty =
+          toFiniteNumber(h.openQuantity ?? h.quantity ?? h.closeQuantity ?? h.size) ?? 0;
+        const rawSide = String(h.side ?? h.direction ?? h.type ?? '').toUpperCase();
+        const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || rawQty < 0;
+        const side: 'LONG' | 'SHORT' = isShort ? 'SHORT' : 'LONG';
+        const qtyAbs = Math.abs(rawQty);
+        const openPx =
+          toFiniteNumber(h.openPrice) ?? toFiniteNumber(h.entryPrice);
+        const closePx =
+          toFiniteNumber(h.closePrice) ??
+          toFiniteNumber(h.closedPrice) ??
+          toFiniteNumber(h.avgClosePrice) ??
+          toFiniteNumber(h.execPrice) ??
+          toFiniteNumber(h.executionPrice) ??
+          toFiniteNumber(h.price);
+        const validOpenPx = openPx !== undefined && openPx > 0 ? openPx : undefined;
+        const validClosePx = closePx !== undefined && closePx > 0 ? closePx : undefined;
+        const levRaw = toFiniteNumber(h.leverage);
+        const levNum = levRaw !== undefined && levRaw > 0 ? levRaw : undefined;
+        const rawMargin = toFiniteNumber(h.margin);
+        const rawCost = toFiniteNumber(h.cost);
+        const estNotional = qtyAbs * (validOpenPx ?? validClosePx ?? 0);
+        let marginUsd: number | undefined =
+          rawMargin !== undefined && rawMargin > 0 ? rawMargin : undefined;
+        if (marginUsd === undefined) {
+          if (rawCost !== undefined && rawCost > 0) {
+            const isNotionalCost =
+              levNum &&
+              levNum > 1 &&
+              estNotional > 0 &&
+              Math.abs(rawCost - estNotional) <= estNotional * 0.15;
+            marginUsd = isNotionalCost ? rawCost / levNum : rawCost;
+          } else if (estNotional > 0) {
+            marginUsd = estNotional / Math.max(1, levNum || 10);
+          }
+        }
+
+        const parsedFin = extractFeeAndNetProfit({
+          raw: h,
+          openPrice: validOpenPx,
+          closePrice: validClosePx,
+          quantity: qtyAbs,
+          side,
+        });
+
+        const closeTsRaw = Number(
+          h.closeTimestamp ?? h.closeTime ?? h.updatedTimestamp ?? h.closedAt ?? h.timestamp ?? 0
+        );
+        const openTsRaw = Number(
+          h.openTimestamp ?? h.openTime ?? h.createdTimestamp ?? h.createdAt ?? 0
+        );
+        const closeOrderId = h.closeOrderId ?? h.orderId;
+
+        return {
+          positionId: String(h.positionId ?? h.id ?? ''),
+          symbol: sym,
+          appSymbol: mapDzengiSymbolToAppSymbol(sym),
+          side,
+          quantity: qtyAbs,
+          leverage: levNum,
+          marginUsd,
+          openPrice: validOpenPx,
+          closePrice: validClosePx,
+          profit: parsedFin.profit,
+          grossProfit: parsedFin.grossProfit,
+          feeUsd: parsedFin.feeUsd,
+          swapUsd: parsedFin.swapUsd,
+          closeOrderId: closeOrderId ? String(closeOrderId) : undefined,
+          openTimestamp: openTsRaw > 0 ? openTsRaw : undefined,
+          closeTimestamp: closeTsRaw > 0 ? closeTsRaw : undefined,
+        };
+      })
+      .filter((item: DzengiClosedHistoryItem) => Boolean(item.positionId && item.symbol));
   } catch {
     return [];
   }
+}
+
+export function createDzengiCloseLogFromHistoryItem(
+  item: DzengiClosedHistoryItem,
+  opts?: {
+    strategyId?: StrategyId;
+    isExternal?: boolean;
+  }
+): DzengiTradeExecutionLog {
+  const appSymbol = item.appSymbol || mapDzengiSymbolToAppSymbol(item.symbol) || 'BTCUSDT';
+  const lev = Math.max(1, item.leverage || 1);
+  const openPx = item.openPrice && item.openPrice > 0 ? item.openPrice : 0;
+  const closePx = item.closePrice && item.closePrice > 0 ? item.closePrice : openPx;
+  const ts = item.closeTimestamp && item.closeTimestamp > 0 ? item.closeTimestamp : Date.now();
+  const outcome = computeDzengiTradeOutcome({
+    openPrice: openPx,
+    closePrice: closePx,
+    side: item.side,
+    leverage: lev,
+    marginUsd: item.marginUsd,
+    realizedProfit: item.profit,
+  });
+
+  // Если биржа вернула фактический profit (в т.ч. комиссии/проскальзывание/б-у) и известна маржа, считаем % от маржи
+  const pnlPercent =
+    typeof item.profit === 'number' &&
+    !isNaN(item.profit) &&
+    item.marginUsd &&
+    item.marginUsd > 0
+      ? (item.profit / item.marginUsd) * 100
+      : outcome.pnlPercent;
+
+  const finalOutcome = {
+    ...outcome,
+    pnlPercent,
+  };
+  const suffix =
+    finalOutcome.entryPrice > 0 || typeof finalOutcome.pnlUsd === 'number'
+      ? ` — ${formatOutcomeSuffix(finalOutcome, item.feeUsd)}`
+      : '';
+  const signalType = opts?.isExternal ? 'Вручную / Биржа' : 'SL / TP / Биржа';
+
+  return {
+    id: `dz-hist-${item.positionId}`,
+    timestamp: ts,
+    symbol: appSymbol,
+    dzengiSymbol: item.symbol,
+    strategyId: opts?.strategyId || 'bj_bot',
+    signalType,
+    action: 'CLOSE',
+    side: 'CLOSE',
+    marketMode: lev > 1 ? 'LEVERAGE' : 'SPOT',
+    leverage: lev,
+    maxUsdPercent: 0,
+    marginUsd: item.marginUsd ? Number(item.marginUsd.toFixed(2)) : 0,
+    notionalUsd:
+      item.quantity > 0 && closePx > 0 ? Number((item.quantity * closePx).toFixed(2)) : 0,
+    quantity: item.quantity,
+    price: closePx,
+    entryPrice: openPx > 0 ? openPx : undefined,
+    exitPrice: closePx > 0 ? closePx : undefined,
+    priceChangePercent: openPx > 0 ? outcome.priceChangePercent : undefined,
+    pnlPercent: finalOutcome.pnlPercent,
+    pnlUsd: finalOutcome.pnlUsd,
+    feeUsd: item.feeUsd,
+    grossPnlUsd: item.grossProfit,
+    exchangeSynced: Boolean(
+      (item.closePrice && item.closePrice > 0) || typeof item.profit === 'number'
+    ),
+    orderId: item.positionId,
+    positionId: item.positionId,
+    status: 'EXECUTED',
+    message: `${opts?.isExternal ? 'Закрыто вручную/на бирже' : 'Закрыто'} #${item.positionId} (${item.symbol} · ${item.side})${suffix}`,
+  };
 }
 
 export function computeDzengiTradeOutcome(params: {
@@ -1003,26 +1460,34 @@ export function computeDzengiTradeOutcome(params: {
   };
 }
 
-function formatOutcomeSuffix(outcome: {
-  entryPrice: number;
-  exitPrice: number;
-  priceChangePercent: number;
-  pnlPercent: number;
-  pnlUsd?: number;
-}): string {
+function formatOutcomeSuffix(
+  outcome: {
+    entryPrice: number;
+    exitPrice: number;
+    priceChangePercent: number;
+    pnlPercent: number;
+    pnlUsd?: number;
+  },
+  feeUsd?: number
+): string {
   const pxSign = outcome.priceChangePercent >= 0 ? '+' : '';
   const pnlSign = outcome.pnlPercent >= 0 ? '+' : '';
   const usdText =
     typeof outcome.pnlUsd === 'number' && !isNaN(outcome.pnlUsd)
       ? ` (${outcome.pnlUsd >= 0 ? '+' : ''}$${outcome.pnlUsd.toFixed(2)})`
       : '';
-  return `цена ${pxSign}${outcome.priceChangePercent.toFixed(2)}% | итог ${pnlSign}${outcome.pnlPercent.toFixed(2)}%${usdText}`;
+  const feeText =
+    typeof feeUsd === 'number' && feeUsd > 0 ? ` | ком. -$${feeUsd.toFixed(2)}` : '';
+  return `цена ${pxSign}${outcome.priceChangePercent.toFixed(2)}% | итог ${pnlSign}${outcome.pnlPercent.toFixed(2)}%${usdText}${feeText}`;
 }
 
 export function createDzengiCloseLogFromPosition(params: {
   position: DzengiOpenPosition;
   closePrice: number;
   realizedProfit?: number;
+  grossProfit?: number;
+  feeUsd?: number;
+  exchangeSynced?: boolean;
   strategyId?: StrategyId;
   signalType: string;
   status: 'EXECUTED' | 'SIMULATED' | 'ERROR';
@@ -1045,8 +1510,23 @@ export function createDzengiCloseLogFromPosition(params: {
         : pos.unrealizedPnl,
   });
 
+  // Если биржа вернула фактический итог (после комиссий) и известна маржа, считаем % от маржи
+  const pnlPercent =
+    typeof params.realizedProfit === 'number' &&
+    !isNaN(params.realizedProfit) &&
+    pos.marginUsd &&
+    pos.marginUsd > 0
+      ? (params.realizedProfit / pos.marginUsd) * 100
+      : outcome.pnlPercent;
+
+  const finalOutcome = {
+    ...outcome,
+    pnlPercent,
+  };
   const suffix =
-    outcome.entryPrice > 0 ? ` — ${formatOutcomeSuffix(outcome)}` : '';
+    finalOutcome.entryPrice > 0
+      ? ` — ${formatOutcomeSuffix(finalOutcome, params.feeUsd)}`
+      : '';
 
   return {
     id: `dz-close-${now}-${pos.positionId || appSymbol}`,
@@ -1061,15 +1541,19 @@ export function createDzengiCloseLogFromPosition(params: {
     leverage: lev,
     maxUsdPercent: 0,
     marginUsd: pos.marginUsd || 0,
-    notionalUsd: pos.quantity * outcome.exitPrice,
+    notionalUsd: pos.quantity * finalOutcome.exitPrice,
     quantity: pos.quantity,
-    price: outcome.exitPrice,
-    entryPrice: outcome.entryPrice,
-    exitPrice: outcome.exitPrice,
-    priceChangePercent: outcome.priceChangePercent,
-    pnlPercent: outcome.pnlPercent,
-    pnlUsd: outcome.pnlUsd,
+    price: finalOutcome.exitPrice,
+    entryPrice: finalOutcome.entryPrice,
+    exitPrice: finalOutcome.exitPrice,
+    priceChangePercent: finalOutcome.priceChangePercent,
+    pnlPercent: finalOutcome.pnlPercent,
+    pnlUsd: finalOutcome.pnlUsd,
+    feeUsd: params.feeUsd,
+    grossPnlUsd: params.grossProfit,
+    exchangeSynced: params.exchangeSynced,
     orderId: pos.positionId,
+    positionId: pos.positionId,
     status: params.status,
     message:
       params.status === 'ERROR'
@@ -1165,25 +1649,42 @@ export async function closeMatchingDzengiPositions(params: {
     const logs: DzengiTradeExecutionLog[] = [];
     for (const pos of matching) {
       params.onClosedPositionId?.(pos.positionId);
+      const startedAt = Date.now();
       const closed = await closeDzengiPositionById(pos.positionId);
-      const resData = closed.result || {};
-      const closePriceRaw = parseFloat(
-        resData.closePrice ?? resData.price ?? resData.avgPrice ?? ''
-      );
-      const closePrice =
-        !isNaN(closePriceRaw) && closePriceRaw > 0
-          ? closePriceRaw
-          : pos.currentPrice || params.currentPrice || pos.openPrice;
-      const profitRaw = parseFloat(
-        resData.rpl ?? resData.profit ?? resData.realizedProfit ?? ''
-      );
-      const realizedProfit = !isNaN(profitRaw) ? profitRaw : pos.unrealizedPnl;
+      let closePrice = pos.currentPrice || params.currentPrice || pos.openPrice;
+      let realizedProfit = pos.unrealizedPnl;
+      let grossProfit: number | undefined;
+      let feeUsd: number | undefined;
+      let exchangeSynced = false;
+
+      if (closed.ok) {
+        const settled = await resolveDzengiCloseSettlement({
+          positionId: pos.positionId,
+          symbol: pos.symbol,
+          side: pos.side,
+          openPrice: pos.openPrice,
+          quantity: pos.quantity,
+          orderRes: closed.result,
+          fallbackClosePrice: closePrice,
+          fallbackProfit: pos.unrealizedPnl,
+          startedAt,
+          waitForSettlement: true,
+        });
+        closePrice = settled.closePrice;
+        realizedProfit = settled.realizedProfit;
+        grossProfit = settled.grossProfit;
+        feeUsd = settled.feeUsd;
+        exchangeSynced = settled.exchangeSynced;
+      }
 
       logs.push(
         createDzengiCloseLogFromPosition({
           position: pos,
           closePrice,
           realizedProfit,
+          grossProfit,
+          feeUsd,
+          exchangeSynced,
           strategyId: params.strategyId,
           signalType: params.signalType,
           status: closed.ok ? 'EXECUTED' : 'ERROR',
@@ -1217,12 +1718,99 @@ export async function closeMatchingDzengiPositions(params: {
   }
 }
 
-export function hasPositionReachedBreakeven50Pct(
+export interface PartialTpStageSpec {
+  stage: 1 | 2;
+  atProgress: number; // e.g. 0.5 (+50% to TP), 0.75 (+75% to TP)
+  shareOfInitial: number; // % of original position size to close at this stage
+  relativePctOfRemaining: number; // % of current remaining quantity to pass to partial close
+  moveSlToProgress?: number; // 0 = breakeven, 0.5 = +50% of TP
+  label: string;
+}
+
+export interface PartialTpPlan {
+  mode: DzengiPartialTpMode;
+  stages: PartialTpStageSpec[];
+  runnerPct: number;
+}
+
+export function getPartialTpPlan(config: {
+  partialTpMode?: DzengiPartialTpMode;
+  partialTpPercent?: number;
+}): PartialTpPlan {
+  const mode: DzengiPartialTpMode =
+    config.partialTpMode === 'ladder_35_35' ||
+    config.partialTpMode === 'single' ||
+    config.partialTpMode === 'ladder_25_25'
+      ? config.partialTpMode
+      : 'ladder_25_25';
+
+  if (mode === 'single') {
+    const pct = Math.max(10, Math.min(90, Math.round(config.partialTpPercent ?? 50)));
+    return {
+      mode,
+      stages: [
+        {
+          stage: 1,
+          atProgress: 0.5,
+          shareOfInitial: pct,
+          relativePctOfRemaining: pct,
+          moveSlToProgress: 0,
+          label: `PARTIAL TP ${pct}% (+50%)`,
+        },
+      ],
+      runnerPct: 100 - pct,
+    };
+  }
+
+  const p1 = mode === 'ladder_35_35' ? 35 : 25;
+  const p2 = mode === 'ladder_35_35' ? 35 : 25;
+  const rel2 = Math.max(10, Math.min(90, Math.round((p2 / (100 - p1)) * 100)));
+
+  return {
+    mode,
+    stages: [
+      {
+        stage: 1,
+        atProgress: 0.5,
+        shareOfInitial: p1,
+        relativePctOfRemaining: p1,
+        moveSlToProgress: 0,
+        label: `PARTIAL TP 1/2 (${p1}% на +50%)`,
+      },
+      {
+        stage: 2,
+        atProgress: 0.75,
+        shareOfInitial: p2,
+        relativePctOfRemaining: rel2,
+        moveSlToProgress: 0.5,
+        label: `PARTIAL TP 2/2 (${p2}% на +75%)`,
+      },
+    ],
+    runnerPct: 100 - p1 - p2,
+  };
+}
+
+export function getPriceAtTpProgress(
   pos: DzengiOpenPosition,
+  progress: number
+): number | null {
+  if (!pos.openPrice || pos.openPrice <= 0) return null;
+  if (typeof pos.takeProfit !== 'number' || pos.takeProfit <= 0) return null;
+  if (pos.side === 'LONG') {
+    if (pos.takeProfit <= pos.openPrice) return null;
+    return pos.openPrice + (pos.takeProfit - pos.openPrice) * progress;
+  }
+  if (pos.takeProfit >= pos.openPrice) return null;
+  return pos.openPrice - (pos.openPrice - pos.takeProfit) * progress;
+}
+
+export function hasPositionReachedTpProgress(
+  pos: DzengiOpenPosition,
+  progress: number,
   livePrice?: number
 ): boolean {
-  if (!pos.openPrice || pos.openPrice <= 0) return false;
-  if (typeof pos.takeProfit !== 'number' || pos.takeProfit <= 0) return false;
+  const target = getPriceAtTpProgress(pos, progress);
+  if (target === null) return false;
   const curPx =
     typeof livePrice === 'number' && livePrice > 0
       ? livePrice
@@ -1230,15 +1818,14 @@ export function hasPositionReachedBreakeven50Pct(
       ? pos.currentPrice
       : 0;
   if (curPx <= 0) return false;
+  return pos.side === 'LONG' ? curPx >= target : curPx <= target;
+}
 
-  if (pos.side === 'LONG') {
-    if (pos.takeProfit <= pos.openPrice) return false;
-    const halfTarget = pos.openPrice + (pos.takeProfit - pos.openPrice) * 0.5;
-    return curPx >= halfTarget;
-  }
-  if (pos.takeProfit >= pos.openPrice) return false;
-  const halfTarget = pos.openPrice - (pos.openPrice - pos.takeProfit) * 0.5;
-  return curPx <= halfTarget;
+export function hasPositionReachedBreakeven50Pct(
+  pos: DzengiOpenPosition,
+  livePrice?: number
+): boolean {
+  return hasPositionReachedTpProgress(pos, 0.5, livePrice);
 }
 
 export async function moveDzengiPositionToBreakeven(
@@ -1248,6 +1835,8 @@ export async function moveDzengiPositionToBreakeven(
     dryRun?: boolean;
     currentPrice?: number;
     signalType?: string;
+    targetStopPrice?: number;
+    targetLabel?: string;
   }
 ): Promise<{
   log?: DzengiTradeExecutionLog;
@@ -1259,7 +1848,10 @@ export async function moveDzengiPositionToBreakeven(
     pos.appSymbol || mapDzengiSymbolToAppSymbol(pos.symbol) || 'BTCUSDT';
   const lev = pos.leverage || 1;
   const strategyId: StrategyId = opts?.strategyId || 'bj_bot';
-  const signalType = opts?.signalType || 'BREAKEVEN +50%';
+  const isProfitLock =
+    typeof opts?.targetStopPrice === 'number' && opts.targetStopPrice > 0;
+  const targetLabel = opts?.targetLabel || (isProfitLock ? '+50% TP' : 'безубыток');
+  const signalType = opts?.signalType || (isProfitLock ? 'SL → +50% TP' : 'BREAKEVEN +50%');
 
   if (!pos.openPrice || pos.openPrice <= 0) {
     return { retryLater: false };
@@ -1272,8 +1864,9 @@ export async function moveDzengiPositionToBreakeven(
   const symRule = rulesMap?.get(pos.symbol);
   const tick = symRule && symRule.tickSize > 0 ? symRule.tickSize : pos.openPrice * 1e-6;
   const priceDec = getTickDecimals(tick, symRule?.quotePrecision ?? 8);
-  const roundedBe = roundToTickDirectional(pos.openPrice, tick, priceDec, 'nearest');
-  const beSl = roundedBe > 0 ? roundedBe : pos.openPrice;
+  const desiredRawSl = isProfitLock ? opts!.targetStopPrice! : pos.openPrice;
+  const roundedBe = roundToTickDirectional(desiredRawSl, tick, priceDec, 'nearest');
+  const beSl = roundedBe > 0 ? roundedBe : desiredRawSl;
   const beFormatted = formatPlainDecimal(beSl, priceDec);
 
   if (pos.side === 'LONG') {
@@ -1338,7 +1931,7 @@ export async function moveDzengiPositionToBreakeven(
         ...baseBeLog,
         id: `dz-sim-be-${now}-${appSymbol}`,
         status: 'SIMULATED',
-        message: `Симуляция безубытка ${pos.symbol} (${pos.side}): SL → цена входа $${beFormatted}`,
+        message: `Симуляция переноса SL ${pos.symbol} (${pos.side}): SL → ${targetLabel} $${beFormatted}`,
       },
     };
   }
@@ -1371,7 +1964,7 @@ export async function moveDzengiPositionToBreakeven(
       log: {
         ...baseBeLog,
         status: 'EXECUTED',
-        message: `SL → безубыток #${pos.positionId} (${pos.symbol} · ${pos.side}): $${beFormatted}`,
+        message: `SL → ${targetLabel} #${pos.positionId} (${pos.symbol} · ${pos.side}): $${beFormatted}`,
       },
     };
   } catch (err: any) {
@@ -1380,7 +1973,7 @@ export async function moveDzengiPositionToBreakeven(
         ...baseBeLog,
         id: `dz-be-err-${now}-${pos.positionId || appSymbol}`,
         status: 'ERROR',
-        message: `Ошибка переноса SL в безубыток #${pos.positionId} (${pos.symbol}): ${
+        message: `Ошибка переноса SL (${targetLabel}) #${pos.positionId} (${pos.symbol}): ${
           err?.message || 'Ошибка API'
         }`,
       },
@@ -1420,6 +2013,12 @@ export function sanitizeDzengiTradeConfig(
     raw.partialTpPercent === undefined || raw.partialTpPercent === null || isNaN(rawPartialPct)
       ? fallback.partialTpPercent ?? 50
       : Math.max(10, Math.min(90, Math.round(rawPartialPct)));
+  const partialTpMode: DzengiPartialTpMode =
+    raw.partialTpMode === 'ladder_35_35' ||
+    raw.partialTpMode === 'single' ||
+    raw.partialTpMode === 'ladder_25_25'
+      ? raw.partialTpMode
+      : fallback.partialTpMode ?? 'ladder_25_25';
 
   const validRules: DzengiTradeRule[] = [];
   const hasExplicitRules = Array.isArray(raw.rules);
@@ -1463,6 +2062,7 @@ export function sanitizeDzengiTradeConfig(
     maxSpreadPercent,
     autoBreakeven,
     autoPartialTp,
+    partialTpMode,
     partialTpPercent,
     rules: hasExplicitRules ? validRules : fallback.rules,
   };
@@ -1585,12 +2185,19 @@ export async function partialCloseDzengiPosition(
   try {
     const qtyStr = formatPlainDecimal(closeQty, qtyDec);
     if (lev > 1) {
+      const startedAt = Date.now();
       const result = await dzengiSignedRequest<any>('POST', '/api/v2/closeTradingPosition', {
         positionId: pos.positionId,
         quantity: qtyStr,
       });
 
-      const afterPositions = await fetchDzengiOpenPositions().catch(() => null);
+      const [afterPositions, fillSummary] = await Promise.all([
+        fetchDzengiOpenPositions().catch(() => null),
+        fetchDzengiTradeFillSummary(pos.symbol, {
+          orderId: result?.orderId ? String(result.orderId) : undefined,
+          afterTimestamp: startedAt,
+        }),
+      ]);
       const stillOpen = afterPositions?.find((p) => p.positionId === pos.positionId);
       const actualClosedQty = stillOpen
         ? Math.max(0, Number((pos.quantity - stillOpen.quantity).toFixed(qtyDec)))
@@ -1599,26 +2206,51 @@ export async function partialCloseDzengiPosition(
       const effectiveClosedQty = actualClosedQty > 0 ? actualClosedQty : closeQty;
       const effectiveRatio = Math.min(1, Math.max(0, effectiveClosedQty / pos.quantity));
       const effectiveClosedMargin = Number((totalMarginUsd * effectiveRatio).toFixed(2));
-      const rplRaw = parseFloat(
-        result?.rpl ?? result?.profit ?? result?.realizedProfit ?? ''
-      );
-      const resCloseRaw = parseFloat(
-        result?.closePrice ?? result?.price ?? result?.avgPrice ?? ''
-      );
+      const resCloseRaw =
+        toFiniteNumber(result?.closePrice) ??
+        toFiniteNumber(result?.closedPrice) ??
+        toFiniteNumber(result?.avgPrice) ??
+        toFiniteNumber(result?.execPrice) ??
+        toFiniteNumber(result?.price);
       const finalExitPx =
-        !isNaN(resCloseRaw) && resCloseRaw > 0 ? resCloseRaw : exitPx;
+        resCloseRaw && resCloseRaw > 0
+          ? resCloseRaw
+          : fillSummary?.avgPrice && fillSummary.avgPrice > 0
+          ? fillSummary.avgPrice
+          : exitPx;
+
+      const parsedFin = extractFeeAndNetProfit({
+        raw: result,
+        openPrice: pos.openPrice,
+        closePrice: finalExitPx,
+        quantity: effectiveClosedQty,
+        side: pos.side,
+        extraFeeUsd: fillSummary?.commissionUsd,
+      });
+
       const finalOutcome = computeDzengiTradeOutcome({
         openPrice: pos.openPrice,
         closePrice: finalExitPx,
         side: pos.side,
         leverage: lev,
         marginUsd: effectiveClosedMargin,
-        realizedProfit: !isNaN(rplRaw) ? rplRaw : undefined,
+        realizedProfit: parsedFin.profit,
       });
-      const fSign = finalOutcome.pnlPercent >= 0 ? '+' : '';
+      const pnlPercent =
+        typeof parsedFin.profit === 'number' &&
+        !isNaN(parsedFin.profit) &&
+        effectiveClosedMargin > 0
+          ? (parsedFin.profit / effectiveClosedMargin) * 100
+          : finalOutcome.pnlPercent;
+
+      const fSign = pnlPercent >= 0 ? '+' : '';
       const fUsd =
         typeof finalOutcome.pnlUsd === 'number' && !isNaN(finalOutcome.pnlUsd)
           ? `, ${finalOutcome.pnlUsd >= 0 ? '+' : ''}$${finalOutcome.pnlUsd.toFixed(2)}`
+          : '';
+      const feeText =
+        parsedFin.feeUsd && parsedFin.feeUsd > 0
+          ? ` (ком. -$${parsedFin.feeUsd.toFixed(2)})`
           : '';
 
       return {
@@ -1636,17 +2268,24 @@ export async function partialCloseDzengiPosition(
           price: finalExitPx,
           exitPrice: finalOutcome.exitPrice,
           priceChangePercent: finalOutcome.priceChangePercent,
-          pnlPercent: finalOutcome.pnlPercent,
+          pnlPercent,
           pnlUsd: finalOutcome.pnlUsd,
+          feeUsd: parsedFin.feeUsd,
+          grossPnlUsd: parsedFin.grossProfit,
+          exchangeSynced: Boolean(
+            (resCloseRaw && resCloseRaw > 0) ||
+              (fillSummary?.avgPrice && fillSummary.avgPrice > 0)
+          ),
           status: 'EXECUTED',
           message: fullyClosed
-            ? `Биржа закрыла позицию полностью при частичной фиксации (${effectiveClosedQty} ${pos.symbol}): ${fSign}${finalOutcome.pnlPercent.toFixed(2)}%${fUsd}`
-            : `Зафиксировано ${pct}% прибыли (${effectiveClosedQty} ${pos.symbol}): ${fSign}${finalOutcome.pnlPercent.toFixed(2)}%${fUsd}. Осталось ${stillOpen?.quantity ?? remQty}`,
+            ? `Биржа закрыла позицию полностью при частичной фиксации (${effectiveClosedQty} ${pos.symbol}): ${fSign}${pnlPercent.toFixed(2)}%${fUsd}${feeText}`
+            : `Зафиксировано ${pct}% прибыли (${effectiveClosedQty} ${pos.symbol}): ${fSign}${pnlPercent.toFixed(2)}%${fUsd}${feeText}. Осталось ${stillOpen?.quantity ?? remQty}`,
         },
       };
     }
 
     // SPOT partial sell
+    const startedAt = Date.now();
     const sellSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
     const orderRes = await dzengiSignedRequest<any>('POST', '/api/v2/order', {
       symbol: pos.symbol,
@@ -1655,6 +2294,41 @@ export async function partialCloseDzengiPosition(
       quantity: qtyStr,
     });
     const orderId = String(orderRes?.orderId ?? orderRes?.id ?? pos.positionId);
+    const fillSummary = await fetchDzengiTradeFillSummary(pos.symbol, {
+      orderId,
+      afterTimestamp: startedAt,
+    });
+    const spotExitPx =
+      fillSummary?.avgPrice && fillSummary.avgPrice > 0 ? fillSummary.avgPrice : exitPx;
+    const spotParsed = extractFeeAndNetProfit({
+      raw: orderRes,
+      openPrice: pos.openPrice,
+      closePrice: spotExitPx,
+      quantity: closeQty,
+      side: pos.side,
+      extraFeeUsd: fillSummary?.commissionUsd,
+    });
+    const spotOutcome = computeDzengiTradeOutcome({
+      openPrice: pos.openPrice,
+      closePrice: spotExitPx,
+      side: pos.side,
+      leverage: 1,
+      marginUsd: closedMarginUsd,
+      realizedProfit: spotParsed.profit,
+    });
+    const spotPct =
+      typeof spotParsed.profit === 'number' && closedMarginUsd > 0
+        ? (spotParsed.profit / closedMarginUsd) * 100
+        : spotOutcome.pnlPercent;
+    const sSign = spotPct >= 0 ? '+' : '';
+    const sUsd =
+      typeof spotOutcome.pnlUsd === 'number' && !isNaN(spotOutcome.pnlUsd)
+        ? `, ${spotOutcome.pnlUsd >= 0 ? '+' : ''}$${spotOutcome.pnlUsd.toFixed(2)}`
+        : '';
+    const sFee =
+      spotParsed.feeUsd && spotParsed.feeUsd > 0
+        ? ` (ком. -$${spotParsed.feeUsd.toFixed(2)})`
+        : '';
 
     return {
       executed: true,
@@ -1664,8 +2338,16 @@ export async function partialCloseDzengiPosition(
       log: {
         ...baseLog,
         orderId,
+        price: spotExitPx,
+        exitPrice: spotOutcome.exitPrice,
+        priceChangePercent: spotOutcome.priceChangePercent,
+        pnlPercent: spotPct,
+        pnlUsd: spotOutcome.pnlUsd,
+        feeUsd: spotParsed.feeUsd,
+        grossPnlUsd: spotParsed.grossProfit,
+        exchangeSynced: Boolean(fillSummary?.avgPrice && fillSummary.avgPrice > 0),
         status: 'EXECUTED',
-        message: `Зафиксировано ${pct}% (спот ${closeQty} ${pos.symbol}): ${pnlSign}${outcome.pnlPercent.toFixed(2)}%${usdSuffix}. Осталось ${remQty}`,
+        message: `Зафиксировано ${pct}% (спот ${closeQty} ${pos.symbol}): ${sSign}${spotPct.toFixed(2)}%${sUsd}${sFee}. Осталось ${remQty}`,
       },
     };
   } catch (err: any) {

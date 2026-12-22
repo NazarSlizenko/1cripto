@@ -37,16 +37,22 @@ import { fetchHistoricalCandles, fetchLatestSpotPrice } from './src/services/exc
 import {
   closeDzengiPositionById,
   closeMatchingDzengiPositions,
+  createDzengiCloseLogFromHistoryItem,
   createDzengiCloseLogFromPosition,
   executeDzengiTradeOrder,
   fetchDzengiAccountSummary,
   fetchDzengiClosedHistory,
   fetchDzengiLeverageSettings,
   fetchDzengiOpenPositions,
+  fetchDzengiTradeFillSummary,
+  getPartialTpPlan,
+  getPriceAtTpProgress,
   hasPositionReachedBreakeven50Pct,
+  hasPositionReachedTpProgress,
   isDzengiTradingConfigured,
   moveDzengiPositionToBreakeven,
   partialCloseDzengiPosition,
+  resolveDzengiCloseSettlement,
   sanitizeDzengiTradeConfig,
 } from './src/services/dzengiTradeService.ts';
 import { computeIndicators } from './src/math/indicators.ts';
@@ -178,8 +184,9 @@ const dzengiExecutionLogs: DzengiTradeExecutionLog[] = [];
 const knownDzengiPositions = new Map<string, DzengiOpenPosition>();
 const recentlyClosedPositionIds = new Set<string>();
 const breakevenMovedPositionIds = new Set<string>();
+const profitLockMovedPositionIds = new Set<string>();
 const breakevenRetryAfterByPosId = new Map<string, number>();
-const partialTpTakenPositionIds = new Set<string>();
+const partialTpStageByPosId = new Map<string, 0 | 1 | 2>();
 const partialTpRetryAfterByPosId = new Map<string, number>();
 const BREAKEVEN_ERROR_COOLDOWN_MS = 5 * 60 * 1000;
 const simulatedPositionsByKey = new Map<
@@ -194,11 +201,15 @@ const simulatedPositionsByKey = new Map<
     stopLoss?: number | null;
     takeProfit?: number | null;
     breakevenMoved?: boolean;
+    profitLockMoved?: boolean;
     partialTpTaken?: boolean;
+    partialTpStage?: 0 | 1 | 2;
   }
 >();
 let strategyPositionsRegistry: DzengiStrategyPositionRecord[] = [];
 let hasSyncedInitialDzengiPositions = false;
+let lastDzengiClosedHistorySyncAt = 0;
+const DZENGI_CLOSED_HISTORY_SYNC_MS = 60 * 1000;
 const persistedTradeIds = new Set<string>();
 const existingTradesByBucket = new Map<
   string,
@@ -385,8 +396,15 @@ async function hydrateStateFromDbOnce(): Promise<void> {
       ) {
         strategyPositionsRegistry = [...latestCfg.dzengiStrategyPositions];
         for (const rec of strategyPositionsRegistry) {
-          if (rec.partialTpTaken && rec.positionId) {
-            partialTpTakenPositionIds.add(rec.positionId);
+          if (!rec.positionId) continue;
+          if (rec.partialTpStage === 1 || rec.partialTpStage === 2) {
+            partialTpStageByPosId.set(rec.positionId, rec.partialTpStage);
+          } else if (rec.partialTpTaken) {
+            // Совместимость со старыми записями (1 шаг) — считаем уже полностью закрытыми по частичному TP
+            partialTpStageByPosId.set(rec.positionId, 2);
+          }
+          if (rec.partialTpLockedSl) {
+            profitLockMovedPositionIds.add(rec.positionId);
           }
         }
       }
@@ -734,8 +752,9 @@ function markClosedPositionId(positionId: string): void {
   if (!positionId) return;
   recentlyClosedPositionIds.add(positionId);
   breakevenMovedPositionIds.delete(positionId);
+  profitLockMovedPositionIds.delete(positionId);
   breakevenRetryAfterByPosId.delete(positionId);
-  partialTpTakenPositionIds.delete(positionId);
+  partialTpStageByPosId.delete(positionId);
   partialTpRetryAfterByPosId.delete(positionId);
   if (recentlyClosedPositionIds.size > 200) {
     const first = recentlyClosedPositionIds.values().next().value;
@@ -918,27 +937,154 @@ async function syncKnownDzengiPositions(
       unregisterClosedPositionId(prevPos.positionId);
       const histItem = history.find((h) => h.positionId === prevPos.positionId);
       let closePrice = histItem?.closePrice;
+      let fillSummary: Awaited<ReturnType<typeof fetchDzengiTradeFillSummary>> = null;
+      if (!closePrice || closePrice <= 0 || !histItem?.feeUsd) {
+        fillSummary = await fetchDzengiTradeFillSummary(prevPos.symbol, {
+          orderId: histItem?.closeOrderId,
+          afterTimestamp: Date.now() - 120000,
+        }).catch(() => null);
+      }
+      if ((!closePrice || closePrice <= 0) && fillSummary?.avgPrice && fillSummary.avgPrice > 0) {
+        closePrice = fillSummary.avgPrice;
+      }
       if (!closePrice || closePrice <= 0) {
         const spot = prevPos.appSymbol
           ? await fetchLatestSpotPrice(prevPos.appSymbol).catch(() => null)
           : null;
         closePrice = spot || prevPos.currentPrice || prevPos.openPrice;
       }
+      const feeUsd =
+        histItem?.feeUsd ??
+        (fillSummary?.commissionUsd && fillSummary.commissionUsd > 0
+          ? fillSummary.commissionUsd
+          : undefined);
+      const exchangeSynced = Boolean(
+        (histItem && (histItem.closePrice || typeof histItem.profit === 'number')) ||
+          (fillSummary?.avgPrice && fillSummary.avgPrice > 0)
+      );
       const closeLog = createDzengiCloseLogFromPosition({
         position: prevPos,
         closePrice,
         realizedProfit: histItem?.profit,
+        grossProfit: histItem?.grossProfit,
+        feeUsd,
+        exchangeSynced,
         strategyId: tracked?.strategyId || prevPos.strategyId || 'bj_bot',
         signalType: 'SL / TP / Биржа',
         status: 'EXECUTED',
       });
       appendDzengiLog(closeLog);
+      scheduleDzengiHistoryRefresh();
     }
   }
 
   knownDzengiPositions.clear();
   for (const [pid, pos] of currentMap.entries()) {
     knownDzengiPositions.set(pid, pos);
+  }
+}
+
+let dzengiHistoryRefreshTimer: NodeJS.Timeout | null = null;
+function scheduleDzengiHistoryRefresh(delayMs = 4000): void {
+  if (!isDzengiTradingConfigured().configured) return;
+  if (dzengiHistoryRefreshTimer) return;
+  dzengiHistoryRefreshTimer = setTimeout(() => {
+    dzengiHistoryRefreshTimer = null;
+    syncDzengiClosedHistoryIntoLogs(true).catch(() => undefined);
+  }, delayMs);
+}
+
+async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
+  if (!isDzengiTradingConfigured().configured) return;
+  if (!force && Date.now() - lastDzengiClosedHistorySyncAt < DZENGI_CLOSED_HISTORY_SYNC_MS) {
+    return;
+  }
+  lastDzengiClosedHistorySyncAt = Date.now();
+
+  const history = await fetchDzengiClosedHistory(100).catch(() => []);
+  if (history.length === 0) return;
+
+  const existingCloseByPosId = new Map<string, number>();
+  for (let i = 0; i < dzengiExecutionLogs.length; i++) {
+    const log = dzengiExecutionLogs[i];
+    if (log.action === 'CLOSE' && log.status === 'EXECUTED') {
+      const pid = log.positionId || log.orderId;
+      if (pid && !existingCloseByPosId.has(String(pid))) {
+        existingCloseByPosId.set(String(pid), i);
+      }
+    }
+  }
+
+  let changed = 0;
+  for (const item of history) {
+    if (!item.positionId) continue;
+    const tracked = strategyPositionsRegistry.find((r) => r.positionId === item.positionId);
+    const settled = createDzengiCloseLogFromHistoryItem(item, {
+      strategyId: tracked?.strategyId,
+      isExternal: !tracked,
+    });
+
+    const existingIdx = existingCloseByPosId.get(item.positionId);
+    if (existingIdx !== undefined) {
+      const prev = dzengiExecutionLogs[existingIdx];
+      const prevExit = prev.exitPrice ?? prev.price ?? 0;
+      const nextExit = settled.exitPrice ?? settled.price ?? 0;
+      const exitChanged = nextExit > 0 && Math.abs(prevExit - nextExit) > 1e-6;
+      const pnlChanged =
+        typeof settled.pnlUsd === 'number' &&
+        (typeof prev.pnlUsd !== 'number' || Math.abs(prev.pnlUsd - settled.pnlUsd) > 0.005);
+      const feeChanged =
+        typeof settled.feeUsd === 'number' &&
+        settled.feeUsd > 0 &&
+        Math.abs((prev.feeUsd ?? 0) - settled.feeUsd) > 0.001;
+      const needsSyncFlag = !prev.exchangeSynced && Boolean(settled.exchangeSynced);
+
+      if (exitChanged || pnlChanged || feeChanged || needsSyncFlag) {
+        const feeText =
+          settled.feeUsd && settled.feeUsd > 0 ? ` | ком. -$${settled.feeUsd.toFixed(2)}` : '';
+        const pxChg =
+          typeof settled.priceChangePercent === 'number' ? settled.priceChangePercent : 0;
+        const pct = typeof settled.pnlPercent === 'number' ? settled.pnlPercent : 0;
+        const usdStr =
+          typeof settled.pnlUsd === 'number'
+            ? ` (${settled.pnlUsd >= 0 ? '+' : ''}$${settled.pnlUsd.toFixed(2)})`
+            : '';
+        const isManualOrStrat = prev.signalType && prev.signalType !== 'Вручную / Биржа';
+        dzengiExecutionLogs[existingIdx] = {
+          ...prev,
+          entryPrice: settled.entryPrice ?? prev.entryPrice,
+          exitPrice: nextExit > 0 ? nextExit : prev.exitPrice,
+          price: nextExit > 0 ? nextExit : prev.price,
+          priceChangePercent: settled.priceChangePercent ?? prev.priceChangePercent,
+          pnlPercent: settled.pnlPercent ?? prev.pnlPercent,
+          pnlUsd: settled.pnlUsd ?? prev.pnlUsd,
+          feeUsd: settled.feeUsd ?? prev.feeUsd,
+          grossPnlUsd: settled.grossPnlUsd ?? prev.grossPnlUsd,
+          exchangeSynced: settled.exchangeSynced || prev.exchangeSynced,
+          message: isManualOrStrat
+            ? `Закрыто #${item.positionId} (${prev.dzengiSymbol} · ${item.side}) — цена ${pxChg >= 0 ? '+' : ''}${pxChg.toFixed(2)}% | итог ${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%${usdStr}${feeText}`
+            : settled.message,
+        };
+        changed += 1;
+      }
+      continue;
+    }
+
+    dzengiExecutionLogs.push(settled);
+    existingCloseByPosId.set(item.positionId, dzengiExecutionLogs.length - 1);
+    changed += 1;
+  }
+
+  if (changed > 0) {
+    dzengiExecutionLogs.sort((a, b) => b.timestamp - a.timestamp);
+    if (dzengiExecutionLogs.length > 150) {
+      dzengiExecutionLogs.length = 150;
+    }
+    if (canUseDb()) {
+      updateLatestDzengiLogsInDb(dzengiExecutionLogs.slice(0, 100)).catch((err) =>
+        handleDbError('updateLatestDzengiLogsInDb', err)
+      );
+    }
   }
 }
 
@@ -1157,11 +1303,15 @@ async function runServerMarketScan(): Promise<void> {
       pos: DzengiOpenPosition,
       livePrice?: number,
       strategyId: StrategyId = 'bj_bot',
-      signalType: string = 'BREAKEVEN +50%'
+      signalType: string = 'BREAKEVEN +50%',
+      opts?: { targetStopPrice?: number; targetLabel?: string; isProfitLock?: boolean }
     ): Promise<void> {
       if (!pos.positionId) return;
-      if (breakevenMovedPositionIds.has(pos.positionId)) return;
-      const retryAfter = breakevenRetryAfterByPosId.get(pos.positionId) || 0;
+      const isProfitLock = Boolean(opts?.isProfitLock);
+      const movedSet = isProfitLock ? profitLockMovedPositionIds : breakevenMovedPositionIds;
+      const retryKey = isProfitLock ? `${pos.positionId}:lock` : pos.positionId;
+      if (movedSet.has(pos.positionId)) return;
+      const retryAfter = breakevenRetryAfterByPosId.get(retryKey) || 0;
       if (Date.now() < retryAfter) return;
 
       const res = await moveDzengiPositionToBreakeven(pos, {
@@ -1169,30 +1319,42 @@ async function runServerMarketScan(): Promise<void> {
         dryRun: false,
         currentPrice: livePrice,
         signalType,
+        targetStopPrice: opts?.targetStopPrice,
+        targetLabel: opts?.targetLabel,
       });
       if (res.alreadyMoved) {
-        breakevenMovedPositionIds.add(pos.positionId);
+        movedSet.add(pos.positionId);
         return;
       }
       if (res.log) {
         appendDzengiLog(res.log);
         if (res.log.status === 'EXECUTED') {
-          breakevenMovedPositionIds.add(pos.positionId);
+          movedSet.add(pos.positionId);
           if (typeof res.log.stopLoss === 'number') {
             pos.stopLoss = res.log.stopLoss;
+          }
+          if (isProfitLock) {
+            const tracked = strategyPositionsRegistry.find((r) => r.positionId === pos.positionId);
+            if (tracked) {
+              tracked.partialTpLockedSl = true;
+              persistStrategyPositionsRegistry();
+            }
           }
           if (
             botState.telegramConfig.botToken.trim() &&
             botState.telegramConfig.chatId.trim()
           ) {
+            const heading = isProfitLock
+              ? '🔒 <b>Dzengi Фиксация стопа (+50% TP)</b>'
+              : '🛡 <b>Dzengi SL → безубыток</b>';
             await sendTelegramAlert(
               botState.telegramConfig,
-              `🛡 <b>Dzengi SL → безубыток</b>\n${res.log.message}`
+              `${heading}\n${res.log.message}`
             ).catch(() => {});
           }
         } else if (res.log.status === 'ERROR') {
           breakevenRetryAfterByPosId.set(
-            pos.positionId,
+            retryKey,
             Date.now() + BREAKEVEN_ERROR_COOLDOWN_MS
           );
           if (
@@ -1201,80 +1363,128 @@ async function runServerMarketScan(): Promise<void> {
           ) {
             await sendTelegramAlert(
               botState.telegramConfig,
-              `⚠️ <b>Dzengi Безубыток</b>\n${res.log.message}`
+              `⚠️ <b>Dzengi Стоп-лосс</b>\n${res.log.message}`
             ).catch(() => {});
           }
         }
       } else if (res.retryLater) {
-        breakevenRetryAfterByPosId.set(pos.positionId, Date.now() + 30000);
+        breakevenRetryAfterByPosId.set(retryKey, Date.now() + 30000);
       }
     }
 
-    async function tryPartialCloseLivePosition(
+    async function manageLivePositionTpAndStop(
       pos: DzengiOpenPosition,
       livePrice?: number,
-      strategyId: StrategyId = 'bj_bot',
-      signalType?: string
+      strategyId: StrategyId = 'bj_bot'
     ): Promise<void> {
       if (!pos.positionId) return;
-      if (partialTpTakenPositionIds.has(pos.positionId)) return;
-      const retryAfter = partialTpRetryAfterByPosId.get(pos.positionId) || 0;
-      if (Date.now() < retryAfter) return;
+      const doBe = dzengiTradeConfig.autoBreakeven ?? true;
+      const doPartial = dzengiTradeConfig.autoPartialTp ?? true;
+      if (!doBe && !doPartial) return;
 
-      const pct = Math.max(10, Math.min(90, Math.round(dzengiTradeConfig.partialTpPercent ?? 50)));
-      const res = await partialCloseDzengiPosition(pos, {
-        strategyId,
-        dryRun: false,
-        currentPrice: livePrice,
-        percent: pct,
-        signalType: signalType || `PARTIAL TP ${pct}% (+50%)`,
-      });
-      if (res.tooSmall) {
-        partialTpTakenPositionIds.add(pos.positionId);
-        return;
+      const plan = getPartialTpPlan(dzengiTradeConfig);
+      const currentStage = partialTpStageByPosId.get(pos.positionId) ?? 0;
+
+      const executeStageClose = async (stageSpec: (typeof plan.stages)[number], nextStage: 1 | 2) => {
+        const retryAfter = partialTpRetryAfterByPosId.get(pos.positionId) || 0;
+        if (Date.now() < retryAfter) return;
+
+        const res = await partialCloseDzengiPosition(pos, {
+          strategyId,
+          dryRun: false,
+          currentPrice: livePrice,
+          percent: stageSpec.relativePctOfRemaining,
+          signalType: stageSpec.label,
+        });
+        if (res.tooSmall) {
+          partialTpStageByPosId.set(pos.positionId, 2);
+          const tracked = strategyPositionsRegistry.find((r) => r.positionId === pos.positionId);
+          if (tracked) {
+            tracked.partialTpTaken = true;
+            tracked.partialTpStage = 2;
+            persistStrategyPositionsRegistry();
+          }
+          return;
+        }
+        if (res.log) {
+          appendDzengiLog(res.log);
+          if (res.log.status === 'EXECUTED') {
+            const targetStage: 1 | 2 = res.fullyClosed ? 2 : nextStage;
+            partialTpStageByPosId.set(pos.positionId, targetStage);
+            if (res.fullyClosed) {
+              markClosedPositionId(pos.positionId);
+              unregisterClosedPositionId(pos.positionId);
+            } else {
+              const tracked = strategyPositionsRegistry.find((r) => r.positionId === pos.positionId);
+              if (tracked) {
+                tracked.partialTpTaken = true;
+                tracked.partialTpStage = targetStage;
+                persistStrategyPositionsRegistry();
+              }
+              if (typeof res.remainingQuantity === 'number' && res.remainingQuantity > 0) {
+                pos.quantity = res.remainingQuantity;
+              }
+              if (typeof res.remainingMarginUsd === 'number') {
+                pos.marginUsd = res.remainingMarginUsd;
+              }
+            }
+            if (
+              botState.telegramConfig.botToken.trim() &&
+              botState.telegramConfig.chatId.trim()
+            ) {
+              await sendTelegramAlert(
+                botState.telegramConfig,
+                `✂️ <b>Dzengi Частичная фиксация (${stageSpec.stage}/${plan.stages.length})</b>\n${res.log.message}`
+              ).catch(() => {});
+            }
+          } else if (res.log.status === 'ERROR') {
+            partialTpRetryAfterByPosId.set(
+              pos.positionId,
+              Date.now() + BREAKEVEN_ERROR_COOLDOWN_MS
+            );
+            if (
+              botState.telegramConfig.botToken.trim() &&
+              botState.telegramConfig.chatId.trim()
+            ) {
+              await sendTelegramAlert(
+                botState.telegramConfig,
+                `⚠️ <b>Dzengi Частичная фиксация</b>\n${res.log.message}`
+              ).catch(() => {});
+            }
+          }
+        }
+      };
+
+      // Ступень 1: +50% пути к TP -> закрыть первую часть и перевести SL в безубыток
+      if (hasPositionReachedBreakeven50Pct(pos, livePrice)) {
+        if (doPartial && currentStage === 0) {
+          const s1 = plan.stages[0];
+          const nextStage: 1 | 2 = plan.stages.length >= 2 ? 1 : 2;
+          await executeStageClose(s1, nextStage);
+        }
+        if (doBe && !recentlyClosedPositionIds.has(pos.positionId)) {
+          await tryMoveLivePositionToBreakeven(pos, livePrice, strategyId, 'BREAKEVEN +50%');
+        }
       }
-      if (res.log) {
-        appendDzengiLog(res.log);
-        if (res.log.status === 'EXECUTED') {
-          partialTpTakenPositionIds.add(pos.positionId);
-          if (res.fullyClosed) {
-            markClosedPositionId(pos.positionId);
-            unregisterClosedPositionId(pos.positionId);
-          } else {
-            const tracked = strategyPositionsRegistry.find((r) => r.positionId === pos.positionId);
-            if (tracked) {
-              tracked.partialTpTaken = true;
-              persistStrategyPositionsRegistry();
-            }
-            if (typeof res.remainingQuantity === 'number' && res.remainingQuantity > 0) {
-              pos.quantity = res.remainingQuantity;
-            }
-            if (typeof res.remainingMarginUsd === 'number') {
-              pos.marginUsd = res.remainingMarginUsd;
-            }
-          }
-          if (
-            botState.telegramConfig.botToken.trim() &&
-            botState.telegramConfig.chatId.trim()
-          ) {
-            await sendTelegramAlert(
-              botState.telegramConfig,
-              `✂️ <b>Dzengi Частичная фиксация</b>\n${res.log.message}`
-            ).catch(() => {});
-          }
-        } else if (res.log.status === 'ERROR') {
-          partialTpRetryAfterByPosId.set(
-            pos.positionId,
-            Date.now() + BREAKEVEN_ERROR_COOLDOWN_MS
-          );
-          if (
-            botState.telegramConfig.botToken.trim() &&
-            botState.telegramConfig.chatId.trim()
-          ) {
-            await sendTelegramAlert(
-              botState.telegramConfig,
-              `⚠️ <b>Dzengi Частичная фиксация</b>\n${res.log.message}`
-            ).catch(() => {});
+
+      // Ступень 2 (лесенка): +75% пути к TP -> закрыть вторую часть и подтянуть SL на +50% TP
+      if (
+        plan.stages.length >= 2 &&
+        hasPositionReachedTpProgress(pos, 0.75, livePrice) &&
+        !recentlyClosedPositionIds.has(pos.positionId)
+      ) {
+        const refreshedStage = partialTpStageByPosId.get(pos.positionId) ?? 0;
+        if (doPartial && currentStage === 1 && refreshedStage === 1) {
+          await executeStageClose(plan.stages[1], 2);
+        }
+        if (doBe && !recentlyClosedPositionIds.has(pos.positionId)) {
+          const lockSl = getPriceAtTpProgress(pos, 0.5);
+          if (lockSl && lockSl > 0) {
+            await tryMoveLivePositionToBreakeven(pos, livePrice, strategyId, 'SL → +50% TP', {
+              targetStopPrice: lockSl,
+              targetLabel: '+50% TP',
+              isProfitLock: true,
+            });
           }
         }
       }
@@ -1285,26 +1495,14 @@ async function runServerMarketScan(): Promise<void> {
       if (livePos) {
         liveDzengiPositions = livePos;
         await syncKnownDzengiPositions(livePos);
-        const doBe = dzengiTradeConfig.autoBreakeven ?? true;
-        const doPartial = dzengiTradeConfig.autoPartialTp ?? true;
-        if (doBe || doPartial) {
+        if ((dzengiTradeConfig.autoBreakeven ?? true) || (dzengiTradeConfig.autoPartialTp ?? true)) {
           for (const pos of liveDzengiPositions) {
             if (hasPositionReachedBreakeven50Pct(pos)) {
               const trackedStrat =
                 pos.strategyId ||
                 strategyPositionsRegistry.find((r) => r.positionId === pos.positionId)?.strategyId ||
                 'bj_bot';
-              if (doPartial) {
-                await tryPartialCloseLivePosition(pos, pos.currentPrice, trackedStrat);
-              }
-              if (doBe && !recentlyClosedPositionIds.has(pos.positionId)) {
-                await tryMoveLivePositionToBreakeven(
-                  pos,
-                  pos.currentPrice,
-                  trackedStrat,
-                  'BREAKEVEN +50%'
-                );
-              }
+              await manageLivePositionTpAndStop(pos, pos.currentPrice, trackedStrat);
             }
           }
         }
@@ -1659,7 +1857,7 @@ async function runServerMarketScan(): Promise<void> {
             }
           }
         }
-        // Универсальный контроль частичной фиксации прибыли и безубытка +50% пути к TP для всех открытых/симулированных позиций по активу
+        // Универсальный контроль лесенки частичной фиксации (+50% / +75% к TP) и переноса SL (б/у -> +50% TP)
         const doAutoBe = dzengiTradeConfig.autoBreakeven ?? true;
         const doAutoPartial = dzengiTradeConfig.autoPartialTp ?? true;
         if (canAutoTrade && (doAutoBe || doAutoPartial)) {
@@ -1677,20 +1875,11 @@ async function runServerMarketScan(): Promise<void> {
                   strategyPositionsRegistry.find((r) => r.positionId === pos.positionId)?.strategyId ||
                   matchingRule?.strategyId ||
                   'bj_bot';
-                if (doAutoPartial) {
-                  await tryPartialCloseLivePosition(pos, lastC.close, trackedStrat);
-                }
-                if (doAutoBe && !recentlyClosedPositionIds.has(pos.positionId)) {
-                  await tryMoveLivePositionToBreakeven(
-                    pos,
-                    lastC.close,
-                    trackedStrat,
-                    'BREAKEVEN +50%'
-                  );
-                }
+                await manageLivePositionTpAndStop(pos, lastC.close, trackedStrat);
               }
             }
           } else {
+            const simPlan = getPartialTpPlan(dzengiTradeConfig);
             for (const rule of dzengiTradeConfig.rules) {
               if (!rule.enabled || rule.symbol !== asset.symbol) continue;
               const simKey = `${rule.symbol}:${rule.strategyId}`;
@@ -1714,14 +1903,20 @@ async function runServerMarketScan(): Promise<void> {
               };
               if (!hasPositionReachedBreakeven50Pct(virtualPos, lastC.close)) continue;
 
-              if (doAutoPartial && !simPos.partialTpTaken) {
+              const prevSimStage: 0 | 1 | 2 =
+                simPos.partialTpStage ?? (simPos.partialTpTaken ? 2 : 0);
+
+              if (doAutoPartial && prevSimStage === 0) {
+                const s1 = simPlan.stages[0];
                 const partialRes = await partialCloseDzengiPosition(virtualPos, {
                   strategyId: rule.strategyId,
                   dryRun: true,
                   currentPrice: lastC.close,
-                  percent: dzengiTradeConfig.partialTpPercent ?? 50,
+                  percent: s1.relativePctOfRemaining,
+                  signalType: s1.label,
                 });
                 simPos.partialTpTaken = true;
+                simPos.partialTpStage = simPlan.stages.length >= 2 ? 1 : 2;
                 if (partialRes.log) {
                   if (typeof partialRes.remainingQuantity === 'number' && partialRes.remainingQuantity > 0) {
                     simPos.quantity = partialRes.remainingQuantity;
@@ -1745,7 +1940,55 @@ async function runServerMarketScan(): Promise<void> {
                 if (simRes.log) {
                   simPos.breakevenMoved = true;
                   simPos.stopLoss = simRes.log.stopLoss ?? simPos.entryPrice;
+                  virtualPos.stopLoss = simPos.stopLoss;
                   appendDzengiLog(simRes.log);
+                }
+              }
+
+              // Ступень 2 (лесенка): +75% пути к TP -> закрыть 2-ю долю и подтянуть SL на +50% TP
+              if (
+                simPlan.stages.length >= 2 &&
+                hasPositionReachedTpProgress(virtualPos, 0.75, lastC.close)
+              ) {
+                if (doAutoPartial && prevSimStage === 1) {
+                  const s2 = simPlan.stages[1];
+                  const partialRes2 = await partialCloseDzengiPosition(virtualPos, {
+                    strategyId: rule.strategyId,
+                    dryRun: true,
+                    currentPrice: lastC.close,
+                    percent: s2.relativePctOfRemaining,
+                    signalType: s2.label,
+                  });
+                  simPos.partialTpStage = 2;
+                  if (partialRes2.log) {
+                    if (typeof partialRes2.remainingQuantity === 'number' && partialRes2.remainingQuantity > 0) {
+                      simPos.quantity = partialRes2.remainingQuantity;
+                      virtualPos.quantity = partialRes2.remainingQuantity;
+                    }
+                    if (typeof partialRes2.remainingMarginUsd === 'number') {
+                      simPos.marginUsd = partialRes2.remainingMarginUsd;
+                      virtualPos.marginUsd = partialRes2.remainingMarginUsd;
+                    }
+                    appendDzengiLog(partialRes2.log);
+                  }
+                }
+                if (doAutoBe && !simPos.profitLockMoved) {
+                  const lockSl = getPriceAtTpProgress(virtualPos, 0.5);
+                  if (lockSl && lockSl > 0) {
+                    const lockRes = await moveDzengiPositionToBreakeven(virtualPos, {
+                      strategyId: rule.strategyId,
+                      dryRun: true,
+                      currentPrice: lastC.close,
+                      signalType: 'SL → +50% TP',
+                      targetStopPrice: lockSl,
+                      targetLabel: '+50% TP',
+                    });
+                    if (lockRes.log) {
+                      simPos.profitLockMoved = true;
+                      simPos.stopLoss = lockRes.log.stopLoss ?? lockSl;
+                      appendDzengiLog(lockRes.log);
+                    }
+                  }
                 }
               }
             }
@@ -2005,6 +2248,7 @@ async function startServer() {
           account = acc;
           positions = pos;
           await syncKnownDzengiPositions(pos);
+          await syncDzengiClosedHistoryIntoLogs();
         } catch (err: any) {
           accountError = err?.message || 'Не удалось получить баланс аккаунта Dzengi';
         }
@@ -2250,6 +2494,7 @@ async function startServer() {
       }
 
       const trackedPos = strategyPositionsRegistry.find((r) => r.positionId === positionId);
+      const startedAt = Date.now();
       markClosedPositionId(positionId);
       const closed = await closeDzengiPositionById(positionId);
       if (!closed.ok) {
@@ -2259,30 +2504,38 @@ async function startServer() {
 
       let closeLog: DzengiTradeExecutionLog | undefined;
       if (pos) {
-        const resData = closed.result || {};
-        const rawClosePx = parseFloat(
-          resData.closePrice ?? resData.price ?? resData.avgPrice ?? ''
-        );
-        let closePrice =
-          !isNaN(rawClosePx) && rawClosePx > 0 ? rawClosePx : pos.currentPrice || 0;
-        if (closePrice <= 0 && pos.appSymbol) {
-          closePrice = (await fetchLatestSpotPrice(pos.appSymbol).catch(() => null)) || pos.openPrice;
+        let fallbackPx = pos.currentPrice || 0;
+        if (fallbackPx <= 0 && pos.appSymbol) {
+          fallbackPx =
+            (await fetchLatestSpotPrice(pos.appSymbol).catch(() => null)) || pos.openPrice;
         }
-        const rawProfit = parseFloat(
-          resData.rpl ?? resData.profit ?? resData.realizedProfit ?? ''
-        );
-        const realizedProfit = !isNaN(rawProfit) ? rawProfit : pos.unrealizedPnl;
+        const settled = await resolveDzengiCloseSettlement({
+          positionId,
+          symbol: pos.symbol,
+          side: pos.side,
+          openPrice: pos.openPrice,
+          quantity: pos.quantity,
+          orderRes: closed.result,
+          fallbackClosePrice: fallbackPx || pos.openPrice,
+          fallbackProfit: pos.unrealizedPnl,
+          startedAt,
+          waitForSettlement: true,
+        });
 
         closeLog = createDzengiCloseLogFromPosition({
           position: pos,
-          closePrice: closePrice || pos.openPrice,
-          realizedProfit,
+          closePrice: settled.closePrice,
+          realizedProfit: settled.realizedProfit,
+          grossProfit: settled.grossProfit,
+          feeUsd: settled.feeUsd,
+          exchangeSynced: settled.exchangeSynced,
           strategyId: trackedPos?.strategyId || pos.strategyId || 'bj_bot',
           signalType: 'MANUAL CLOSE',
           status: 'EXECUTED',
         });
         appendDzengiLog(closeLog);
         knownDzengiPositions.delete(positionId);
+        scheduleDzengiHistoryRefresh();
       }
 
       res.json({ ok: true, result: closed.result, log: closeLog });

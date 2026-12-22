@@ -715,6 +715,8 @@ export interface DzengiTradeRule {
   closeOnExitSignal: boolean;
 }
 
+export type DzengiPartialTpMode = 'ladder_25_25' | 'ladder_35_35' | 'single';
+
 export interface DzengiAutoTradeConfig {
   enabled: boolean;
   dryRun: boolean;
@@ -723,6 +725,7 @@ export interface DzengiAutoTradeConfig {
   maxSpreadPercent: number;
   autoBreakeven: boolean;
   autoPartialTp?: boolean;
+  partialTpMode?: DzengiPartialTpMode;
   partialTpPercent?: number;
   rules: DzengiTradeRule[];
 }
@@ -772,6 +775,8 @@ export interface DzengiStrategyPositionRecord {
   marketMode: DzengiMarketMode;
   openedAt: number;
   partialTpTaken?: boolean;
+  partialTpStage?: 0 | 1 | 2;
+  partialTpLockedSl?: boolean;
 }
 
 export interface DzengiTradeExecutionLog {
@@ -797,6 +802,9 @@ export interface DzengiTradeExecutionLog {
   priceChangePercent?: number;
   pnlPercent?: number;
   pnlUsd?: number;
+  feeUsd?: number;
+  grossPnlUsd?: number;
+  exchangeSynced?: boolean;
   orderId?: string;
   positionId?: string;
   status: 'EXECUTED' | 'SIMULATED' | 'SKIPPED' | 'ERROR';
@@ -811,6 +819,7 @@ export const DEFAULT_DZENGI_TRADE_CONFIG: DzengiAutoTradeConfig = {
   maxSpreadPercent: 1.5,
   autoBreakeven: true,
   autoPartialTp: true,
+  partialTpMode: 'ladder_25_25',
   partialTpPercent: 50,
   rules: [
     {
