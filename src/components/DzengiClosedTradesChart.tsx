@@ -13,8 +13,6 @@ import {
 
 interface DzengiClosedTradesChartProps {
   logs: DzengiTradeExecutionLog[];
-  onSyncHistory?: () => void;
-  syncingHistory?: boolean;
 }
 
 type TradeFilterMode = 'all' | 'live' | 'sim';
@@ -59,8 +57,6 @@ function formatSignedPct(val: number): string {
 
 export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = ({
   logs,
-  onSyncHistory,
-  syncingHistory = false,
 }) => {
   const [filterMode, setFilterMode] = useState<TradeFilterMode>('all');
   const [unit, setUnit] = useState<MetricUnit>('usd');
@@ -593,18 +589,6 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
               </button>
             ))}
           </div>
-
-          {onSyncHistory && (
-            <button
-              type="button"
-              onClick={onSyncHistory}
-              disabled={syncingHistory}
-              title="Догрузить закрытые сделки с Dzengi в базу данных (старые записи не удаляются)"
-              className="px-2.5 py-1 rounded-lg text-[11px] font-medium bg-[#11151D] border border-white/[0.06] text-slate-300 hover:text-white hover:border-white/[0.14] disabled:opacity-50 transition-colors cursor-pointer"
-            >
-              {syncingHistory ? 'Синхронизация...' : 'Синхр. БД'}
-            </button>
-          )}
         </div>
       </div>
 

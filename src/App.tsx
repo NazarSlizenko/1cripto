@@ -272,7 +272,6 @@ export default function App() {
   const [dzengiPositions, setDzengiPositions] = useState<DzengiOpenPosition[]>([]);
   const [dzengiLogs, setDzengiLogs] = useState<DzengiTradeExecutionLog[]>([]);
   const [dzengiClosedTrades, setDzengiClosedTrades] = useState<DzengiTradeExecutionLog[]>([]);
-  const [dzengiClosedSyncing, setDzengiClosedSyncing] = useState<boolean>(false);
   const dzengiClosedVersionRef = useRef<number>(0);
   const [dzengiAccountError, setDzengiAccountError] = useState<string | null>(null);
   const [dzengiFeedback, setDzengiFeedback] = useState<{
@@ -303,32 +302,6 @@ export default function App() {
       // ignore transient error
     }
   }, []);
-
-  const handleSyncDzengiClosedHistory = useCallback(async () => {
-    const token = idTokenRef.current;
-    if (!token || dzengiClosedSyncing) return;
-    setDzengiClosedSyncing(true);
-    try {
-      const res = await fetch('/api/dzengi/closed-trades/sync', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (res.ok) {
-        const data = await res.json().catch(() => null);
-        await fetchDzengiClosedTrades(token, true);
-        if (typeof data?.addedCount === 'number' && data.addedCount > 0) {
-          setDzengiFeedback({
-            type: 'success',
-            message: `Загружено новых закрытых сделок в БД: ${data.addedCount}`,
-          });
-        }
-      }
-    } catch {
-      // ignore transient error
-    } finally {
-      setDzengiClosedSyncing(false);
-    }
-  }, [dzengiClosedSyncing, fetchDzengiClosedTrades]);
 
   const fetchDzengiStatus = useCallback(
     async (tokenOverride?: string) => {
@@ -2024,8 +1997,6 @@ export default function App() {
           {rightPanelTab === 'trading' && (
             <DzengiClosedTradesChart
               logs={dzengiClosedTrades.length > 0 ? dzengiClosedTrades : dzengiLogs}
-              onSyncHistory={dzengiConfigured ? handleSyncDzengiClosedHistory : undefined}
-              syncingHistory={dzengiClosedSyncing}
             />
           )}
         </div>
