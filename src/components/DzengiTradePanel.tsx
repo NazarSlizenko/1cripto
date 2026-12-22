@@ -585,6 +585,71 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
               />
             </button>
           </div>
+
+          <div className="pt-2 border-t border-white/[0.06] space-y-2">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <div className="text-[11px] font-medium text-slate-200">
+                  Частичная фиксация на +50% к TP
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Закрывает долю позиции на полпути к Take Profit и забирает прибыль
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={config.autoPartialTp ?? true}
+                aria-label="Частичная фиксация прибыли на 50% пути к TP"
+                disabled={saving}
+                onClick={() =>
+                  onUpdateConfig({
+                    ...config,
+                    autoPartialTp: !(config.autoPartialTp ?? true),
+                  })
+                }
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                  (config.autoPartialTp ?? true)
+                    ? 'bg-emerald-500 border-transparent'
+                    : 'bg-[#171C26] border-white/[0.14]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                    (config.autoPartialTp ?? true) ? 'translate-x-[18px]' : 'translate-x-[3px]'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {(config.autoPartialTp ?? true) && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-slate-400">Доля закрытия</span>
+                <div className="grid grid-cols-3 gap-1 p-0.5 bg-[#11151D] border border-white/[0.06] rounded-md w-[150px]">
+                  {([25, 50, 75] as const).map((pct) => {
+                    const active = (config.partialTpPercent ?? 50) === pct;
+                    return (
+                      <button
+                        key={pct}
+                        type="button"
+                        disabled={saving}
+                        onClick={() =>
+                          onUpdateConfig({ ...config, partialTpPercent: pct })
+                        }
+                        className={`py-1 rounded text-[10px] font-mono tabular-nums cursor-pointer transition-colors ${
+                          active
+                            ? 'bg-emerald-500/20 text-emerald-300 font-semibold'
+                            : 'text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        {pct}%
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
@@ -1064,6 +1129,12 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
                       {log.action === 'BREAKEVEN' && (
                         <span className="px-1.5 py-0.5 rounded font-sans text-[10px] font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/25 shrink-0">
                           SL → БЕЗУБЫТОК
+                        </span>
+                      )}
+
+                      {log.action === 'PARTIAL_TP' && (
+                        <span className="px-1.5 py-0.5 rounded font-sans text-[10px] font-semibold bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 shrink-0">
+                          ЧАСТ. TP ({log.maxUsdPercent || 50}%)
                         </span>
                       )}
 

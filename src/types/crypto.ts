@@ -722,6 +722,8 @@ export interface DzengiAutoTradeConfig {
   maxConcurrentExposurePercent: number;
   maxSpreadPercent: number;
   autoBreakeven: boolean;
+  autoPartialTp?: boolean;
+  partialTpPercent?: number;
   rules: DzengiTradeRule[];
 }
 
@@ -769,6 +771,7 @@ export interface DzengiStrategyPositionRecord {
   side: 'LONG' | 'SHORT';
   marketMode: DzengiMarketMode;
   openedAt: number;
+  partialTpTaken?: boolean;
 }
 
 export interface DzengiTradeExecutionLog {
@@ -778,7 +781,7 @@ export interface DzengiTradeExecutionLog {
   dzengiSymbol: string;
   strategyId: StrategyId;
   signalType: string;
-  action: 'OPEN' | 'CLOSE' | 'BREAKEVEN';
+  action: 'OPEN' | 'CLOSE' | 'BREAKEVEN' | 'PARTIAL_TP';
   side: 'BUY' | 'SELL' | 'CLOSE';
   marketMode: DzengiMarketMode;
   leverage: number;
@@ -807,6 +810,8 @@ export const DEFAULT_DZENGI_TRADE_CONFIG: DzengiAutoTradeConfig = {
   maxConcurrentExposurePercent: 40,
   maxSpreadPercent: 1.5,
   autoBreakeven: true,
+  autoPartialTp: true,
+  partialTpPercent: 50,
   rules: [
     {
       id: 'rule-btc-bj-lev10',

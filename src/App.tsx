@@ -70,6 +70,7 @@ import {
 import { InteractiveChart } from './components/InteractiveChart';
 import { RightControlPanel } from './components/RightControlPanel';
 import { StatsAnalyticsChart } from './components/StatsAnalyticsChart';
+import { DzengiClosedTradesChart } from './components/DzengiClosedTradesChart';
 import { LogIn, LogOut, RefreshCw, Wallet } from 'lucide-react';
 
 const SYNC_INTERVAL_MS = 10000;
@@ -1883,7 +1884,7 @@ export default function App() {
         {/* ЛЕВАЯ КОЛОНКА: Интерактивный график + график статистики в разделе «Статистика 30м» */}
         <div
           className={
-            rightPanelTab === 'stats30m'
+            rightPanelTab === 'stats30m' || rightPanelTab === 'trading'
               ? 'lg:col-span-8 flex flex-col gap-4 min-w-0'
               : 'lg:col-span-8 lg:sticky lg:top-4 min-w-0'
           }
@@ -1958,6 +1959,10 @@ export default function App() {
               />
             );
           })()}
+
+          {rightPanelTab === 'trading' && (
+            <DzengiClosedTradesChart logs={dzengiLogs} />
+          )}
         </div>
 
         {/* ПРАВАЯ КОЛОНКА: Аналитика, стратегии, статистика и Telegram-управление */}

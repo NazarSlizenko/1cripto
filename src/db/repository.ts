@@ -204,7 +204,7 @@ function extractPersistedConfigs(row: typeof botConfigs.$inferSelect): Persisted
     dzengiTradeConfig: __dzengiTradeConfig
       ? { ...DEFAULT_DZENGI_TRADE_CONFIG, ...__dzengiTradeConfig }
       : DEFAULT_DZENGI_TRADE_CONFIG,
-    dzengiLogs: Array.isArray(__dzengiLogs) ? __dzengiLogs.slice(0, 30) : [],
+    dzengiLogs: Array.isArray(__dzengiLogs) ? __dzengiLogs.slice(0, 100) : [],
     dzengiStrategyPositions: Array.isArray(__dzengiStrategyPositions)
       ? __dzengiStrategyPositions.slice(0, 100)
       : [],
@@ -264,7 +264,7 @@ export async function upsertUserBotConfig(
       ...(payload.supertrendConfig ? { __supertrendConfig: payload.supertrendConfig } : {}),
       ...(payload.dzengiTradeConfig ? { __dzengiTradeConfig: payload.dzengiTradeConfig } : {}),
       ...(Array.isArray(payload.dzengiLogs) && payload.dzengiLogs.length > 0
-        ? { __dzengiLogs: payload.dzengiLogs.slice(0, 30) }
+        ? { __dzengiLogs: payload.dzengiLogs.slice(0, 100) }
         : {}),
       ...(Array.isArray(payload.dzengiStrategyPositions) && payload.dzengiStrategyPositions.length > 0
         ? { __dzengiStrategyPositions: payload.dzengiStrategyPositions.slice(0, 100) }
@@ -854,7 +854,7 @@ export async function updateLatestDzengiLogsInDb(
       .set({
         strategyConfig: {
           ...prev,
-          __dzengiLogs: dzengiLogs.slice(0, 30),
+          __dzengiLogs: dzengiLogs.slice(0, 100),
         } as RsiBbStrategyConfig,
       })
       .where(eq(botConfigs.id, rows[0].id));

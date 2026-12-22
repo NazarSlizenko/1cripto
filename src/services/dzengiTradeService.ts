@@ -1411,6 +1411,15 @@ export function sanitizeDzengiTradeConfig(
     typeof raw.autoBreakeven === 'boolean'
       ? raw.autoBreakeven
       : fallback.autoBreakeven ?? true;
+  const autoPartialTp =
+    typeof raw.autoPartialTp === 'boolean'
+      ? raw.autoPartialTp
+      : fallback.autoPartialTp ?? true;
+  const rawPartialPct = Number(raw.partialTpPercent);
+  const partialTpPercent =
+    raw.partialTpPercent === undefined || raw.partialTpPercent === null || isNaN(rawPartialPct)
+      ? fallback.partialTpPercent ?? 50
+      : Math.max(10, Math.min(90, Math.round(rawPartialPct)));
 
   const validRules: DzengiTradeRule[] = [];
   const hasExplicitRules = Array.isArray(raw.rules);
@@ -1453,6 +1462,221 @@ export function sanitizeDzengiTradeConfig(
     maxConcurrentExposurePercent: maxExposure,
     maxSpreadPercent,
     autoBreakeven,
+    autoPartialTp,
+    partialTpPercent,
     rules: hasExplicitRules ? validRules : fallback.rules,
   };
+}
+
+export async function partialCloseDzengiPosition(
+  pos: DzengiOpenPosition,
+  opts: {
+    strategyId?: StrategyId;
+    dryRun?: boolean;
+    currentPrice?: number;
+    percent?: number;
+    signalType?: string;
+  }
+): Promise<{
+  log?: DzengiTradeExecutionLog;
+  executed?: boolean;
+  fullyClosed?: boolean;
+  tooSmall?: boolean;
+  remainingQuantity?: number;
+  remainingMarginUsd?: number;
+}> {
+  const now = Date.now();
+  const appSymbol =
+    pos.appSymbol || mapDzengiSymbolToAppSymbol(pos.symbol) || 'BTCUSDT';
+  const lev = Math.max(1, pos.leverage || 1);
+  const strategyId: StrategyId = opts.strategyId || 'bj_bot';
+  const pct = Math.max(10, Math.min(90, Math.round(opts.percent ?? 50)));
+  const signalType = opts.signalType || `PARTIAL TP ${pct}% (+50%)`;
+
+  if (!pos.openPrice || pos.openPrice <= 0 || !pos.quantity || pos.quantity <= 0) {
+    return { tooSmall: true };
+  }
+
+  const [rulesMap, dzTicker] = await Promise.all([
+    getDzengiSymbolRulesMap().catch(() => null),
+    fetchDzengiSymbolTicker(pos.symbol).catch(() => null),
+  ]);
+  const symRule = rulesMap?.get(pos.symbol);
+  const stepSize = symRule?.stepSize && symRule.stepSize > 0 ? symRule.stepSize : 0.0001;
+  const minQty = symRule?.minQty && symRule.minQty > 0 ? symRule.minQty : stepSize;
+  const qtyDec = Math.min(symRule?.baseAssetPrecision ?? 6, decimalsFromStep(stepSize));
+
+  const closeQty = floorToStep(pos.quantity * (pct / 100), stepSize, qtyDec);
+  const remQty = Number((pos.quantity - closeQty).toFixed(qtyDec));
+  if (closeQty < minQty || remQty < minQty) {
+    return { tooSmall: true };
+  }
+
+  const exitPx =
+    pos.side === 'LONG'
+      ? (dzTicker && dzTicker.bidPrice > 0 ? dzTicker.bidPrice : opts.currentPrice || pos.currentPrice || pos.openPrice)
+      : (dzTicker && dzTicker.askPrice > 0 ? dzTicker.askPrice : opts.currentPrice || pos.currentPrice || pos.openPrice);
+
+  const totalMarginUsd = pos.marginUsd ?? (pos.quantity * pos.openPrice) / lev;
+  const closeRatio = Math.min(1, Math.max(0, closeQty / pos.quantity));
+  const closedMarginUsd = Number((totalMarginUsd * closeRatio).toFixed(2));
+  const remainingMarginUsd = Number(Math.max(0, totalMarginUsd - closedMarginUsd).toFixed(2));
+
+  const outcome = computeDzengiTradeOutcome({
+    openPrice: pos.openPrice,
+    closePrice: exitPx,
+    side: pos.side,
+    leverage: lev,
+    marginUsd: closedMarginUsd,
+  });
+
+  const pnlSign = outcome.pnlPercent >= 0 ? '+' : '';
+  const usdSuffix =
+    typeof outcome.pnlUsd === 'number' && !isNaN(outcome.pnlUsd)
+      ? `, ${outcome.pnlUsd >= 0 ? '+' : ''}$${outcome.pnlUsd.toFixed(2)}`
+      : '';
+
+  const baseLog = {
+    id: `dz-ptp-${now}-${pos.positionId || appSymbol}`,
+    timestamp: now,
+    symbol: appSymbol,
+    dzengiSymbol: pos.symbol,
+    strategyId,
+    signalType,
+    action: 'PARTIAL_TP' as const,
+    side: 'CLOSE' as const,
+    marketMode: lev > 1 ? ('LEVERAGE' as const) : ('SPOT' as const),
+    leverage: lev,
+    maxUsdPercent: pct,
+    marginUsd: closedMarginUsd,
+    notionalUsd: Number((closeQty * exitPx).toFixed(2)),
+    quantity: closeQty,
+    price: exitPx,
+    stopLoss: pos.stopLoss ?? null,
+    takeProfit: pos.takeProfit ?? null,
+    entryPrice: outcome.entryPrice,
+    exitPrice: outcome.exitPrice,
+    priceChangePercent: outcome.priceChangePercent,
+    pnlPercent: outcome.pnlPercent,
+    pnlUsd: outcome.pnlUsd,
+    orderId: pos.positionId,
+    positionId: pos.positionId,
+  };
+
+  if (opts.dryRun) {
+    return {
+      executed: true,
+      fullyClosed: false,
+      remainingQuantity: remQty,
+      remainingMarginUsd,
+      log: {
+        ...baseLog,
+        id: `dz-sim-ptp-${now}-${appSymbol}`,
+        status: 'SIMULATED',
+        message: `Симуляция частичной фиксации ${pct}% (${closeQty} ${pos.symbol}): ${pnlSign}${outcome.pnlPercent.toFixed(2)}%${usdSuffix}. Осталось ${remQty}`,
+      },
+    };
+  }
+
+  if (!isDzengiTradingConfigured().configured) {
+    return {};
+  }
+
+  try {
+    const qtyStr = formatPlainDecimal(closeQty, qtyDec);
+    if (lev > 1) {
+      const result = await dzengiSignedRequest<any>('POST', '/api/v2/closeTradingPosition', {
+        positionId: pos.positionId,
+        quantity: qtyStr,
+      });
+
+      const afterPositions = await fetchDzengiOpenPositions().catch(() => null);
+      const stillOpen = afterPositions?.find((p) => p.positionId === pos.positionId);
+      const actualClosedQty = stillOpen
+        ? Math.max(0, Number((pos.quantity - stillOpen.quantity).toFixed(qtyDec)))
+        : pos.quantity;
+      const fullyClosed = afterPositions !== null && !stillOpen;
+      const effectiveClosedQty = actualClosedQty > 0 ? actualClosedQty : closeQty;
+      const effectiveRatio = Math.min(1, Math.max(0, effectiveClosedQty / pos.quantity));
+      const effectiveClosedMargin = Number((totalMarginUsd * effectiveRatio).toFixed(2));
+      const rplRaw = parseFloat(
+        result?.rpl ?? result?.profit ?? result?.realizedProfit ?? ''
+      );
+      const resCloseRaw = parseFloat(
+        result?.closePrice ?? result?.price ?? result?.avgPrice ?? ''
+      );
+      const finalExitPx =
+        !isNaN(resCloseRaw) && resCloseRaw > 0 ? resCloseRaw : exitPx;
+      const finalOutcome = computeDzengiTradeOutcome({
+        openPrice: pos.openPrice,
+        closePrice: finalExitPx,
+        side: pos.side,
+        leverage: lev,
+        marginUsd: effectiveClosedMargin,
+        realizedProfit: !isNaN(rplRaw) ? rplRaw : undefined,
+      });
+      const fSign = finalOutcome.pnlPercent >= 0 ? '+' : '';
+      const fUsd =
+        typeof finalOutcome.pnlUsd === 'number' && !isNaN(finalOutcome.pnlUsd)
+          ? `, ${finalOutcome.pnlUsd >= 0 ? '+' : ''}$${finalOutcome.pnlUsd.toFixed(2)}`
+          : '';
+
+      return {
+        executed: true,
+        fullyClosed,
+        remainingQuantity: stillOpen ? stillOpen.quantity : 0,
+        remainingMarginUsd: stillOpen
+          ? stillOpen.marginUsd ?? Math.max(0, totalMarginUsd - effectiveClosedMargin)
+          : 0,
+        log: {
+          ...baseLog,
+          quantity: effectiveClosedQty,
+          marginUsd: effectiveClosedMargin,
+          notionalUsd: Number((effectiveClosedQty * finalExitPx).toFixed(2)),
+          price: finalExitPx,
+          exitPrice: finalOutcome.exitPrice,
+          priceChangePercent: finalOutcome.priceChangePercent,
+          pnlPercent: finalOutcome.pnlPercent,
+          pnlUsd: finalOutcome.pnlUsd,
+          status: 'EXECUTED',
+          message: fullyClosed
+            ? `Биржа закрыла позицию полностью при частичной фиксации (${effectiveClosedQty} ${pos.symbol}): ${fSign}${finalOutcome.pnlPercent.toFixed(2)}%${fUsd}`
+            : `Зафиксировано ${pct}% прибыли (${effectiveClosedQty} ${pos.symbol}): ${fSign}${finalOutcome.pnlPercent.toFixed(2)}%${fUsd}. Осталось ${stillOpen?.quantity ?? remQty}`,
+        },
+      };
+    }
+
+    // SPOT partial sell
+    const sellSide = pos.side === 'LONG' ? 'SELL' : 'BUY';
+    const orderRes = await dzengiSignedRequest<any>('POST', '/api/v2/order', {
+      symbol: pos.symbol,
+      side: sellSide,
+      type: 'MARKET',
+      quantity: qtyStr,
+    });
+    const orderId = String(orderRes?.orderId ?? orderRes?.id ?? pos.positionId);
+
+    return {
+      executed: true,
+      fullyClosed: false,
+      remainingQuantity: remQty,
+      remainingMarginUsd,
+      log: {
+        ...baseLog,
+        orderId,
+        status: 'EXECUTED',
+        message: `Зафиксировано ${pct}% (спот ${closeQty} ${pos.symbol}): ${pnlSign}${outcome.pnlPercent.toFixed(2)}%${usdSuffix}. Осталось ${remQty}`,
+      },
+    };
+  } catch (err: any) {
+    return {
+      executed: false,
+      log: {
+        ...baseLog,
+        id: `dz-ptp-err-${now}-${pos.positionId || appSymbol}`,
+        status: 'ERROR',
+        message: `Частичная фиксация ${pos.symbol} отклонена: ${err?.message || 'ошибка API Dzengi'}`,
+      },
+    };
+  }
 }
