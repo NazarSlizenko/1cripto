@@ -1004,32 +1004,80 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
   const history = await fetchDzengiClosedHistory(100).catch(() => []);
   if (history.length === 0) return;
 
-  const existingCloseByPosId = new Map<string, number>();
-  for (let i = 0; i < dzengiExecutionLogs.length; i++) {
+  let changed = 0;
+
+  // Автоматическая очистка битых dz-hist-* записей от старой версии (одинаковое время sync и/или пустые цены+PnL)
+  const histBySecCount = new Map<number, number>();
+  for (const log of dzengiExecutionLogs) {
+    if (log.id.startsWith('dz-hist-') && log.timestamp > 0) {
+      const sec = Math.floor(log.timestamp / 5000);
+      histBySecCount.set(sec, (histBySecCount.get(sec) || 0) + 1);
+    }
+  }
+  const freshHistIds = new Set(history.map((h) => h.positionId));
+  for (let i = dzengiExecutionLogs.length - 1; i >= 0; i--) {
     const log = dzengiExecutionLogs[i];
-    if (log.action === 'CLOSE' && log.status === 'EXECUTED') {
-      const pid = log.positionId || log.orderId;
-      if (pid && !existingCloseByPosId.has(String(pid))) {
-        existingCloseByPosId.set(String(pid), i);
-      }
+    if (!log.id.startsWith('dz-hist-')) continue;
+    const isGhostEmpty =
+      !log.entryPrice && !log.exitPrice && typeof log.pnlUsd !== 'number';
+    const sec = Math.floor((log.timestamp || 0) / 5000);
+    const isClusteredBogus =
+      !freshHistIds.has(log.positionId || log.orderId || '') &&
+      (histBySecCount.get(sec) || 0) >= 3;
+    const hasZeroTs = !log.timestamp || log.timestamp <= 0;
+    if (isGhostEmpty || isClusteredBogus || hasZeroTs) {
+      dzengiExecutionLogs.splice(i, 1);
+      changed += 1;
     }
   }
 
-  let changed = 0;
+  // Карты для восстановления реальной стратегии и цены входа по positionId (после удаления из active registry)
+  const botLogByPosId = new Map<string, DzengiTradeExecutionLog>();
+  const existingCloseByPosId = new Map<string, number>();
+  for (let i = 0; i < dzengiExecutionLogs.length; i++) {
+    const log = dzengiExecutionLogs[i];
+    const pid = String(log.positionId || log.orderId || '').trim();
+    if (!pid) continue;
+    if (
+      (log.action === 'OPEN' || log.action === 'PARTIAL_TP' || log.action === 'BREAKEVEN') &&
+      log.status === 'EXECUTED'
+    ) {
+      const existing = botLogByPosId.get(pid);
+      if (!existing || (log.action === 'OPEN' && existing.action !== 'OPEN')) {
+        botLogByPosId.set(pid, log);
+      }
+    }
+    if (log.action === 'CLOSE' && log.status === 'EXECUTED' && !existingCloseByPosId.has(pid)) {
+      existingCloseByPosId.set(pid, i);
+    }
+  }
+
   for (const item of history) {
     if (!item.positionId) continue;
     const tracked = strategyPositionsRegistry.find((r) => r.positionId === item.positionId);
+    const botLog = botLogByPosId.get(item.positionId);
+    const resolvedStrategyId = tracked?.strategyId ?? botLog?.strategyId;
+    const isExternal = !tracked && !botLog;
+    const fallbackEntryPrice = botLog?.entryPrice ?? (botLog?.action === 'OPEN' ? botLog.price : undefined);
+    const fallbackMarginUsd = botLog?.marginUsd && botLog.marginUsd > 0 ? botLog.marginUsd : undefined;
+
     const settled = createDzengiCloseLogFromHistoryItem(item, {
-      strategyId: tracked?.strategyId,
-      isExternal: !tracked,
+      strategyId: resolvedStrategyId,
+      isExternal,
+      fallbackEntryPrice,
+      fallbackMarginUsd,
     });
 
     const existingIdx = existingCloseByPosId.get(item.positionId);
     if (existingIdx !== undefined) {
       const prev = dzengiExecutionLogs[existingIdx];
+      const isHistRow = prev.id.startsWith('dz-hist-');
       const prevExit = prev.exitPrice ?? prev.price ?? 0;
-      const nextExit = settled.exitPrice ?? settled.price ?? 0;
+      const nextExit = settled.exitPrice ?? 0;
       const exitChanged = nextExit > 0 && Math.abs(prevExit - nextExit) > 1e-6;
+      const entryChanged =
+        Boolean(settled.entryPrice) &&
+        (!prev.entryPrice || Math.abs(prev.entryPrice - settled.entryPrice!) > 1e-6);
       const pnlChanged =
         typeof settled.pnlUsd === 'number' &&
         (typeof prev.pnlUsd !== 'number' || Math.abs(prev.pnlUsd - settled.pnlUsd) > 0.005);
@@ -1038,8 +1086,16 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
         settled.feeUsd > 0 &&
         Math.abs((prev.feeUsd ?? 0) - settled.feeUsd) > 0.001;
       const needsSyncFlag = !prev.exchangeSynced && Boolean(settled.exchangeSynced);
+      const tsChanged =
+        isHistRow &&
+        settled.timestamp > 0 &&
+        Math.abs((prev.timestamp || 0) - settled.timestamp) > 1000;
+      const strategyFixed =
+        isHistRow &&
+        !isExternal &&
+        (prev.signalType === 'Вручную / Биржа' || prev.strategyId !== resolvedStrategyId);
 
-      if (exitChanged || pnlChanged || feeChanged || needsSyncFlag) {
+      if (exitChanged || entryChanged || pnlChanged || feeChanged || needsSyncFlag || tsChanged || strategyFixed) {
         const feeText =
           settled.feeUsd && settled.feeUsd > 0 ? ` | ком. -$${settled.feeUsd.toFixed(2)}` : '';
         const pxChg =
@@ -1049,9 +1105,15 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
           typeof settled.pnlUsd === 'number'
             ? ` (${settled.pnlUsd >= 0 ? '+' : ''}$${settled.pnlUsd.toFixed(2)})`
             : '';
-        const isManualOrStrat = prev.signalType && prev.signalType !== 'Вручную / Биржа';
+        const nextSignalType = strategyFixed
+          ? 'SL / TP / Биржа'
+          : prev.signalType;
+        const isManualOrStrat = nextSignalType && nextSignalType !== 'Вручную / Биржа';
         dzengiExecutionLogs[existingIdx] = {
           ...prev,
+          timestamp: tsChanged ? settled.timestamp : prev.timestamp,
+          strategyId: strategyFixed && resolvedStrategyId ? resolvedStrategyId : prev.strategyId,
+          signalType: nextSignalType,
           entryPrice: settled.entryPrice ?? prev.entryPrice,
           exitPrice: nextExit > 0 ? nextExit : prev.exitPrice,
           price: nextExit > 0 ? nextExit : prev.price,
@@ -1062,13 +1124,17 @@ async function syncDzengiClosedHistoryIntoLogs(force = false): Promise<void> {
           grossPnlUsd: settled.grossPnlUsd ?? prev.grossPnlUsd,
           exchangeSynced: settled.exchangeSynced || prev.exchangeSynced,
           message: isManualOrStrat
-            ? `Закрыто #${item.positionId} (${prev.dzengiSymbol} · ${item.side}) — цена ${pxChg >= 0 ? '+' : ''}${pxChg.toFixed(2)}% | итог ${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%${usdStr}${feeText}`
+            ? `Закрыто #${item.positionId} (${prev.dzengiSymbol} · ${item.side})${settled.entryPrice && nextExit > 0 ? ` — цена ${pxChg >= 0 ? '+' : ''}${pxChg.toFixed(2)}% | итог ${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%${usdStr}${feeText}` : typeof settled.pnlUsd === 'number' ? ` — итог${usdStr}${feeText}` : feeText}`
             : settled.message,
         };
         changed += 1;
       }
       continue;
     }
+
+    // Не добавляем в журнал пустые или без реального времени записи (иначе они забьют топ с одинаковым временем)
+    if (settled.timestamp <= 0) continue;
+    if (!settled.entryPrice && !settled.exitPrice && typeof settled.pnlUsd !== 'number') continue;
 
     dzengiExecutionLogs.push(settled);
     existingCloseByPosId.set(item.positionId, dzengiExecutionLogs.length - 1);

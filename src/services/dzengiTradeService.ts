@@ -1251,6 +1251,31 @@ export async function resolveDzengiCloseSettlement(params: {
   };
 }
 
+let loggedDzengiHistoryShape = false;
+
+function parseDzengiTimestampMs(val: any): number | undefined {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val) || val <= 0) return undefined;
+    // Если пришли секунды (10 цифр) — переводим в миллисекунды
+    const ms = val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+    return ms >= 1500000000000 && ms <= 4102444800000 ? ms : undefined;
+  }
+  const str = String(val).trim();
+  if (!str) return undefined;
+  if (/^\d+(\.\d+)?$/.test(str)) {
+    const num = Number(str);
+    if (!Number.isFinite(num) || num <= 0) return undefined;
+    const ms = num < 1e12 ? Math.round(num * 1000) : Math.round(num);
+    return ms >= 1500000000000 && ms <= 4102444800000 ? ms : undefined;
+  }
+  const parsed = Date.parse(str);
+  if (Number.isFinite(parsed) && parsed >= 1500000000000 && parsed <= 4102444800000) {
+    return parsed;
+  }
+  return undefined;
+}
+
 export async function fetchDzengiClosedHistory(
   limit: number = 100
 ): Promise<DzengiClosedHistoryItem[]> {
@@ -1259,90 +1284,210 @@ export async function fetchDzengiClosedHistory(
     const raw = await dzengiSignedRequest<any>('GET', '/api/v2/tradingPositionsHistory', {
       limit,
     });
-    const list = Array.isArray(raw?.history)
+    const list: any[] = Array.isArray(raw?.history)
       ? raw.history
       : Array.isArray(raw?.positions)
       ? raw.positions
+      : Array.isArray(raw?.data)
+      ? raw.data
       : Array.isArray(raw)
       ? raw
       : [];
 
-    return list
-      .map((h: any): DzengiClosedHistoryItem => {
-        const sym = String(h.symbol || '');
-        const rawQty =
-          toFiniteNumber(h.openQuantity ?? h.quantity ?? h.closeQuantity ?? h.size) ?? 0;
-        const rawSide = String(h.side ?? h.direction ?? h.type ?? '').toUpperCase();
-        const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || rawQty < 0;
-        const side: 'LONG' | 'SHORT' = isShort ? 'SHORT' : 'LONG';
-        const qtyAbs = Math.abs(rawQty);
-        const openPx =
-          toFiniteNumber(h.openPrice) ?? toFiniteNumber(h.entryPrice);
-        const closePx =
-          toFiniteNumber(h.closePrice) ??
-          toFiniteNumber(h.closedPrice) ??
-          toFiniteNumber(h.avgClosePrice) ??
-          toFiniteNumber(h.execPrice) ??
-          toFiniteNumber(h.executionPrice) ??
-          toFiniteNumber(h.price);
-        const validOpenPx = openPx !== undefined && openPx > 0 ? openPx : undefined;
-        const validClosePx = closePx !== undefined && closePx > 0 ? closePx : undefined;
-        const levRaw = toFiniteNumber(h.leverage);
-        const levNum = levRaw !== undefined && levRaw > 0 ? levRaw : undefined;
-        const rawMargin = toFiniteNumber(h.margin);
-        const rawCost = toFiniteNumber(h.cost);
-        const estNotional = qtyAbs * (validOpenPx ?? validClosePx ?? 0);
-        let marginUsd: number | undefined =
-          rawMargin !== undefined && rawMargin > 0 ? rawMargin : undefined;
-        if (marginUsd === undefined) {
-          if (rawCost !== undefined && rawCost > 0) {
-            const isNotionalCost =
-              levNum &&
-              levNum > 1 &&
-              estNotional > 0 &&
-              Math.abs(rawCost - estNotional) <= estNotional * 0.15;
-            marginUsd = isNotionalCost ? rawCost / levNum : rawCost;
-          } else if (estNotional > 0) {
-            marginUsd = estNotional / Math.max(1, levNum || 10);
-          }
+    if (!loggedDzengiHistoryShape && list.length > 0 && list[0] && typeof list[0] === 'object') {
+      loggedDzengiHistoryShape = true;
+      console.log(
+        '[DzengiHistoryShape] count=',
+        list.length,
+        'keys=',
+        Object.keys(list[0]).join(','),
+        'topKeys=',
+        raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.keys(raw).join(',') : 'array'
+      );
+    }
+
+    const OPEN_ONLY_STATES = new Set([
+      'OPEN',
+      'OPENED',
+      'CREATED',
+      'ACTIVE',
+      'NEW',
+      'PENDING',
+      'CANCELLED',
+      'REJECTED',
+      'EDIT',
+      'EDITED',
+      'MODIFIED',
+    ]);
+
+    // Группируем события по positionId: Dzengi может отдавать OPEN + CLOSE отдельными строками
+    const grouped = new Map<string, { open?: DzengiClosedHistoryItem; close?: DzengiClosedHistoryItem; isOpenOnly: boolean }>();
+
+    for (const h of list) {
+      if (!h || typeof h !== 'object') continue;
+      const posId = String(h.positionId ?? h.id ?? h.orderId ?? h.dealId ?? '').trim();
+      const sym = String(h.symbol || raw?.symbol || '').trim();
+      if (!posId || !sym) continue;
+
+      const stateStr = String(
+        h.state ?? h.status ?? h.eventType ?? h.action ?? h.operation ?? ''
+      )
+        .trim()
+        .toUpperCase();
+      const isOpenOnlyEvent = Boolean(stateStr && OPEN_ONLY_STATES.has(stateStr));
+
+      const rawQty =
+        toFiniteNumber(
+          h.openQuantity ??
+            h.closeQuantity ??
+            h.closedQuantity ??
+            h.quantity ??
+            h.openAmount ??
+            h.amount ??
+            h.size ??
+            h.qty ??
+            h.executedQty
+        ) ?? 0;
+      const rawSide = String(h.side ?? h.direction ?? h.type ?? '').toUpperCase();
+      const isShort = rawSide === 'SELL' || rawSide === 'SHORT' || rawQty < 0;
+      const side: 'LONG' | 'SHORT' = isShort ? 'SHORT' : 'LONG';
+      const qtyAbs = Math.abs(rawQty);
+
+      const openPx =
+        toFiniteNumber(h.openPrice) ??
+        toFiniteNumber(h.entryPrice) ??
+        toFiniteNumber(h.avgOpenPrice) ??
+        toFiniteNumber(h.startPrice) ??
+        toFiniteNumber(h.openExecPrice);
+      const closePx =
+        toFiniteNumber(h.closePrice) ??
+        toFiniteNumber(h.closedPrice) ??
+        toFiniteNumber(h.avgClosePrice) ??
+        toFiniteNumber(h.execPrice) ??
+        toFiniteNumber(h.executionPrice) ??
+        toFiniteNumber(h.closeExecPrice) ??
+        toFiniteNumber(h.avgPrice) ??
+        toFiniteNumber(h.price);
+      const validOpenPx = openPx !== undefined && openPx > 0 ? openPx : undefined;
+      const validClosePx = closePx !== undefined && closePx > 0 ? closePx : undefined;
+
+      const levRaw = toFiniteNumber(h.leverage);
+      const levNum = levRaw !== undefined && levRaw > 0 ? levRaw : undefined;
+      const rawMargin = toFiniteNumber(h.margin);
+      const rawCost = toFiniteNumber(h.cost);
+      const estNotional = qtyAbs * (validOpenPx ?? validClosePx ?? 0);
+      let marginUsd: number | undefined =
+        rawMargin !== undefined && rawMargin > 0 ? rawMargin : undefined;
+      if (marginUsd === undefined) {
+        if (rawCost !== undefined && rawCost > 0) {
+          const isNotionalCost =
+            levNum &&
+            levNum > 1 &&
+            estNotional > 0 &&
+            Math.abs(rawCost - estNotional) <= estNotional * 0.15;
+          marginUsd = isNotionalCost ? rawCost / levNum : rawCost;
+        } else if (estNotional > 0) {
+          marginUsd = estNotional / Math.max(1, levNum || 10);
         }
+      }
 
-        const parsedFin = extractFeeAndNetProfit({
-          raw: h,
-          openPrice: validOpenPx,
-          closePrice: validClosePx,
-          quantity: qtyAbs,
-          side,
-        });
+      const parsedFin = extractFeeAndNetProfit({
+        raw: h,
+        openPrice: validOpenPx,
+        closePrice: validClosePx,
+        quantity: qtyAbs,
+        side,
+      });
 
-        const closeTsRaw = Number(
-          h.closeTimestamp ?? h.closeTime ?? h.updatedTimestamp ?? h.closedAt ?? h.timestamp ?? 0
-        );
-        const openTsRaw = Number(
-          h.openTimestamp ?? h.openTime ?? h.createdTimestamp ?? h.createdAt ?? 0
-        );
-        const closeOrderId = h.closeOrderId ?? h.orderId;
+      const closeTs =
+        parseDzengiTimestampMs(h.closeTimestamp) ??
+        parseDzengiTimestampMs(h.closedTimestamp) ??
+        parseDzengiTimestampMs(h.execTimestamp) ??
+        parseDzengiTimestampMs(h.executionTimestamp) ??
+        parseDzengiTimestampMs(h.closeTime) ??
+        parseDzengiTimestampMs(h.closedTime) ??
+        parseDzengiTimestampMs(h.execTime) ??
+        parseDzengiTimestampMs(h.updatedTimestamp) ??
+        parseDzengiTimestampMs(h.updateTime) ??
+        parseDzengiTimestampMs(h.closedAt) ??
+        parseDzengiTimestampMs(h.timestamp) ??
+        parseDzengiTimestampMs(h.time) ??
+        parseDzengiTimestampMs(h.date);
+      const openTs =
+        parseDzengiTimestampMs(h.openTimestamp) ??
+        parseDzengiTimestampMs(h.openTime) ??
+        parseDzengiTimestampMs(h.createdTimestamp) ??
+        parseDzengiTimestampMs(h.createdAt) ??
+        parseDzengiTimestampMs(h.startTime);
+      const closeOrderId = h.closeOrderId ?? h.orderId;
 
-        return {
-          positionId: String(h.positionId ?? h.id ?? ''),
-          symbol: sym,
-          appSymbol: mapDzengiSymbolToAppSymbol(sym),
-          side,
-          quantity: qtyAbs,
-          leverage: levNum,
-          marginUsd,
-          openPrice: validOpenPx,
-          closePrice: validClosePx,
-          profit: parsedFin.profit,
-          grossProfit: parsedFin.grossProfit,
-          feeUsd: parsedFin.feeUsd,
-          swapUsd: parsedFin.swapUsd,
-          closeOrderId: closeOrderId ? String(closeOrderId) : undefined,
-          openTimestamp: openTsRaw > 0 ? openTsRaw : undefined,
-          closeTimestamp: closeTsRaw > 0 ? closeTsRaw : undefined,
-        };
-      })
-      .filter((item: DzengiClosedHistoryItem) => Boolean(item.positionId && item.symbol));
+      const parsedItem: DzengiClosedHistoryItem = {
+        positionId: posId,
+        symbol: sym,
+        appSymbol: mapDzengiSymbolToAppSymbol(sym),
+        side,
+        quantity: qtyAbs,
+        leverage: levNum,
+        marginUsd,
+        openPrice: validOpenPx,
+        closePrice: validClosePx,
+        profit: parsedFin.profit,
+        grossProfit: parsedFin.grossProfit,
+        feeUsd: parsedFin.feeUsd,
+        swapUsd: parsedFin.swapUsd,
+        closeOrderId: closeOrderId ? String(closeOrderId) : undefined,
+        openTimestamp: openTs,
+        closeTimestamp: closeTs,
+      };
+
+      const entry = grouped.get(posId) || { isOpenOnly: true };
+      if (isOpenOnlyEvent && parsedFin.profit === undefined && !validClosePx) {
+        if (!entry.open || (parsedItem.openPrice && !entry.open.openPrice)) {
+          entry.open = parsedItem;
+        }
+      } else {
+        entry.isOpenOnly = false;
+        const prevTs = entry.close?.closeTimestamp ?? 0;
+        const nextTs = parsedItem.closeTimestamp ?? 0;
+        if (!entry.close || nextTs >= prevTs) {
+          entry.close = {
+            ...entry.close,
+            ...parsedItem,
+            openPrice: parsedItem.openPrice ?? entry.close?.openPrice ?? entry.open?.openPrice,
+            closePrice: parsedItem.closePrice ?? entry.close?.closePrice,
+            marginUsd: parsedItem.marginUsd ?? entry.close?.marginUsd ?? entry.open?.marginUsd,
+            leverage: parsedItem.leverage ?? entry.close?.leverage ?? entry.open?.leverage,
+            quantity: parsedItem.quantity > 0 ? parsedItem.quantity : entry.close?.quantity || entry.open?.quantity || 0,
+            profit: parsedItem.profit ?? entry.close?.profit,
+            grossProfit: parsedItem.grossProfit ?? entry.close?.grossProfit,
+            feeUsd: parsedItem.feeUsd ?? entry.close?.feeUsd,
+            openTimestamp: parsedItem.openTimestamp ?? entry.close?.openTimestamp ?? entry.open?.openTimestamp,
+            closeTimestamp: parsedItem.closeTimestamp ?? entry.close?.closeTimestamp,
+          };
+        } else if (entry.close) {
+          entry.close.openPrice = entry.close.openPrice ?? parsedItem.openPrice;
+          entry.close.openTimestamp = entry.close.openTimestamp ?? parsedItem.openTimestamp;
+          entry.close.feeUsd = entry.close.feeUsd ?? parsedItem.feeUsd;
+          entry.close.profit = entry.close.profit ?? parsedItem.profit;
+        }
+      }
+      grouped.set(posId, entry);
+    }
+
+    const result: DzengiClosedHistoryItem[] = [];
+    for (const entry of grouped.values()) {
+      if (entry.isOpenOnly || !entry.close) continue;
+      const merged = entry.close;
+      if (!merged.openPrice && entry.open?.openPrice) {
+        merged.openPrice = entry.open.openPrice;
+      }
+      if (!merged.openTimestamp && entry.open?.openTimestamp) {
+        merged.openTimestamp = entry.open.openTimestamp;
+      }
+      result.push(merged);
+    }
+
+    return result;
   } catch {
     return [];
   }
@@ -1353,19 +1498,33 @@ export function createDzengiCloseLogFromHistoryItem(
   opts?: {
     strategyId?: StrategyId;
     isExternal?: boolean;
+    fallbackEntryPrice?: number;
+    fallbackMarginUsd?: number;
   }
 ): DzengiTradeExecutionLog {
   const appSymbol = item.appSymbol || mapDzengiSymbolToAppSymbol(item.symbol) || 'BTCUSDT';
   const lev = Math.max(1, item.leverage || 1);
-  const openPx = item.openPrice && item.openPrice > 0 ? item.openPrice : 0;
-  const closePx = item.closePrice && item.closePrice > 0 ? item.closePrice : openPx;
-  const ts = item.closeTimestamp && item.closeTimestamp > 0 ? item.closeTimestamp : Date.now();
+  const openPx =
+    item.openPrice && item.openPrice > 0
+      ? item.openPrice
+      : opts?.fallbackEntryPrice && opts.fallbackEntryPrice > 0
+      ? opts.fallbackEntryPrice
+      : 0;
+  const closePx = item.closePrice && item.closePrice > 0 ? item.closePrice : 0;
+  const effectiveMargin = item.marginUsd ?? opts?.fallbackMarginUsd;
+  // НЕ подставляем Date.now(), если биржа не прислала реальное время сделки
+  const ts =
+    item.closeTimestamp && item.closeTimestamp > 0
+      ? item.closeTimestamp
+      : item.openTimestamp && item.openTimestamp > 0
+      ? item.openTimestamp
+      : 0;
   const outcome = computeDzengiTradeOutcome({
     openPrice: openPx,
-    closePrice: closePx,
+    closePrice: closePx > 0 ? closePx : openPx,
     side: item.side,
     leverage: lev,
-    marginUsd: item.marginUsd,
+    marginUsd: effectiveMargin,
     realizedProfit: item.profit,
   });
 
@@ -1373,17 +1532,20 @@ export function createDzengiCloseLogFromHistoryItem(
   const pnlPercent =
     typeof item.profit === 'number' &&
     !isNaN(item.profit) &&
-    item.marginUsd &&
-    item.marginUsd > 0
-      ? (item.profit / item.marginUsd) * 100
-      : outcome.pnlPercent;
+    effectiveMargin &&
+    effectiveMargin > 0
+      ? (item.profit / effectiveMargin) * 100
+      : openPx > 0 && closePx > 0
+      ? outcome.pnlPercent
+      : undefined;
 
   const finalOutcome = {
     ...outcome,
-    pnlPercent,
+    pnlPercent: pnlPercent ?? 0,
   };
+  const hasRealPrices = openPx > 0 && closePx > 0;
   const suffix =
-    finalOutcome.entryPrice > 0 || typeof finalOutcome.pnlUsd === 'number'
+    hasRealPrices || typeof finalOutcome.pnlUsd === 'number'
       ? ` — ${formatOutcomeSuffix(finalOutcome, item.feeUsd)}`
       : '';
   const signalType = opts?.isExternal ? 'Вручную / Биржа' : 'SL / TP / Биржа';
@@ -1400,21 +1562,21 @@ export function createDzengiCloseLogFromHistoryItem(
     marketMode: lev > 1 ? 'LEVERAGE' : 'SPOT',
     leverage: lev,
     maxUsdPercent: 0,
-    marginUsd: item.marginUsd ? Number(item.marginUsd.toFixed(2)) : 0,
+    marginUsd: effectiveMargin ? Number(effectiveMargin.toFixed(2)) : 0,
     notionalUsd:
-      item.quantity > 0 && closePx > 0 ? Number((item.quantity * closePx).toFixed(2)) : 0,
+      item.quantity > 0 && (closePx || openPx) > 0
+        ? Number((item.quantity * (closePx || openPx)).toFixed(2))
+        : 0,
     quantity: item.quantity,
-    price: closePx,
+    price: closePx > 0 ? closePx : openPx,
     entryPrice: openPx > 0 ? openPx : undefined,
     exitPrice: closePx > 0 ? closePx : undefined,
-    priceChangePercent: openPx > 0 ? outcome.priceChangePercent : undefined,
-    pnlPercent: finalOutcome.pnlPercent,
+    priceChangePercent: hasRealPrices ? outcome.priceChangePercent : undefined,
+    pnlPercent,
     pnlUsd: finalOutcome.pnlUsd,
     feeUsd: item.feeUsd,
     grossPnlUsd: item.grossProfit,
-    exchangeSynced: Boolean(
-      (item.closePrice && item.closePrice > 0) || typeof item.profit === 'number'
-    ),
+    exchangeSynced: Boolean(closePx > 0 || typeof item.profit === 'number'),
     orderId: item.positionId,
     positionId: item.positionId,
     status: 'EXECUTED',

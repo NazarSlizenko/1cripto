@@ -702,7 +702,12 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                   <th className="text-left px-3 py-2 font-medium">Время</th>
                   <th className="text-left px-3 py-2 font-medium">Инструмент</th>
                   <th className="text-left px-3 py-2 font-medium">Тип</th>
-                  <th className="text-right px-3 py-2 font-medium">Вход → Выход</th>
+                  <th
+                    className="text-right px-3 py-2 font-medium"
+                    title="Цена открытия позиции → цена закрытия позиции"
+                  >
+                    Вход → Выход
+                  </th>
                   <th className="text-right px-3 py-2 font-medium">Ком.</th>
                   <th className="text-right px-3 py-2 font-medium">PnL %</th>
                   <th className="text-right px-3 py-2 font-medium">PnL $</th>
@@ -715,12 +720,14 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                   return (
                 <tr key={t.id} className="hover:bg-white/[0.02]">
                   <td className="px-3 py-2 text-slate-400 whitespace-nowrap">
-                    {new Date(t.timestamp).toLocaleString('ru-RU', {
-                      day: '2-digit',
-                      month: '2-digit',
-                      hour: '2-digit',
-                      minute: '2-digit',
-                    })}
+                    {t.timestamp > 0
+                      ? new Date(t.timestamp).toLocaleString('ru-RU', {
+                          day: '2-digit',
+                          month: '2-digit',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })
+                      : '—'}
                   </td>
                   <td className="px-3 py-2 whitespace-nowrap font-sans">
                     <span className="text-white font-semibold">{t.baseAsset}</span>
@@ -750,9 +757,11 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                   <td
                     className="px-3 py-2 text-right text-slate-400 whitespace-nowrap"
                     title={
-                      t.exchangeSynced
-                        ? 'Цена выхода сверена с историей/исполнением Dzengi'
-                        : 'Расчётная цена на момент сигнала/закрытия'
+                      t.entryPrice && t.exitPrice
+                        ? t.exchangeSynced
+                          ? 'Цены открытия и закрытия сверены с исполнением Dzengi'
+                          : 'Расчётная цена на момент сигнала/закрытия'
+                        : 'Биржа Dzengi не передала обе цены (входа/выхода) для этой записи'
                     }
                   >
                     {t.entryPrice && t.exitPrice ? (
@@ -763,6 +772,10 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                           <span className="inline-block w-1.5 h-1.5 rounded-full bg-emerald-400/80 ml-1.5 align-middle" />
                         )}
                       </>
+                    ) : t.entryPrice ? (
+                      <span>вх. ${formatCryptoPrice(t.entryPrice, t.symbol)} → —</span>
+                    ) : t.exitPrice ? (
+                      <span>— → вых. ${formatCryptoPrice(t.exitPrice, t.symbol)}</span>
                     ) : (
                       '—'
                     )}
