@@ -684,16 +684,11 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       {/* Equity Curve Chart */}
       <div className="p-4">{renderEquitySvg()}</div>
 
-      {/* Recent Closed Trades List (latest 50 records) */}
+      {/* Recent Closed Trades List (latest 25 records) */}
       {closedTradesAsc.length > 0 && (
         <div className="border-t border-white/[0.06]">
           <div className="px-3.5 py-1.5 bg-[#0D1118] border-b border-white/[0.04] flex items-center justify-between text-[10px] text-slate-500">
-            <span>Последние закрытые сделки</span>
-            <span className="font-mono tabular-nums">
-              {closedTradesAsc.length > 50
-                ? `50 из ${closedTradesAsc.length}`
-                : `${closedTradesAsc.length}`}
-            </span>
+            <span>Последние {Math.min(25, closedTradesAsc.length)} сделок</span>
           </div>
           <div className="overflow-x-auto max-h-[320px] overflow-y-auto">
             <table className="w-full text-[11px] font-mono tabular-nums">
@@ -714,7 +709,7 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.04]">
-                {[...closedTradesAsc].slice(-50).reverse().map((t) => {
+                {[...closedTradesAsc].slice(-25).reverse().map((t) => {
                   const tradeVal = effectiveUnit === 'usd' ? t.pnlUsd : t.pnlPercent;
                   const isBe = Math.abs(tradeVal) < stats.beEpsilon;
                   return (

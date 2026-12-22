@@ -1063,10 +1063,7 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
       <div className="rounded-xl border border-white/[0.08] bg-[#0B0E14] overflow-hidden">
         <div className="px-3.5 py-2.5 border-b border-white/[0.06] flex items-center justify-between">
           <span className="text-xs font-semibold text-white">
-            Журнал ордеров
-            {logs.length > 0
-              ? ` (${logs.length > 50 ? `50 из ${logs.length}` : logs.length})`
-              : ''}
+            Журнал ордеров{logs.length > 0 ? ` (${Math.min(25, logs.length)})` : ''}
           </span>
           {currentSpotPrice > 0 && (
             <span className="text-[10px] font-mono tabular-nums text-slate-500">
@@ -1079,8 +1076,8 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             Записей пока нет — здесь будут появляться исполнения, симуляции, пропуски и ошибки по сигналам или ручным кнопкам.
           </div>
         ) : (
-          <div className="divide-y divide-white/[0.06] max-h-[360px] overflow-y-auto">
-            {logs.slice(0, 50).map((log) => {
+          <div className="divide-y divide-white/[0.06] max-h-[340px] overflow-y-auto">
+            {logs.slice(0, 25).map((log) => {
               const hasOutcome = typeof log.priceChangePercent === 'number';
               const pxPct = log.priceChangePercent ?? 0;
               const pnlPct = log.pnlPercent;

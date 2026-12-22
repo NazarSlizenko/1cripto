@@ -6,6 +6,7 @@
 import express from 'express';
 import compression from 'compression';
 import crypto from 'crypto';
+import zlib from 'zlib';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -230,13 +231,16 @@ let cachedDbStats30m: {
   data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
 } | null = null;
 
-let cachedStats30m: {
+interface CachedStats30mEntry {
   updatedAt: number;
   data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
-  json: string;
+  gzip: Buffer;
   etag: string;
   etagHash: string;
-} | null = null;
+}
+
+let cachedStats30m: CachedStats30mEntry | null = null;
+let inFlightStats30mPromise: Promise<CachedStats30mEntry> | null = null;
 
 function canUseDb(): boolean {
   return isDatabaseConfigured() && Date.now() >= dbBackoffUntil;
@@ -344,9 +348,23 @@ function normalizeMigratedKeaConfig(raw?: Partial<KeaConfig> | null): KeaConfig 
 function rememberSignalId(signalId: string): void {
   if (!sentSet.has(signalId)) {
     sentSet.add(signalId);
+    if (sentSet.size > 500) {
+      const oldest = sentSet.values().next().value;
+      if (oldest) sentSet.delete(oldest);
+    }
     botState.sentSignalIds.push(signalId);
     if (botState.sentSignalIds.length > 300) {
       botState.sentSignalIds = botState.sentSignalIds.slice(-300);
+    }
+  }
+}
+
+function rememberExecutedTradeSignalId(key: string): void {
+  if (!executedTradeSignalIds.has(key)) {
+    executedTradeSignalIds.add(key);
+    if (executedTradeSignalIds.size > 500) {
+      const oldest = executedTradeSignalIds.values().next().value;
+      if (oldest) executedTradeSignalIds.delete(oldest);
     }
   }
 }
@@ -682,39 +700,48 @@ async function computeReconciledPairStats30m(
   };
 }
 
-async function getCachedAll30mStatsPayload(): Promise<{
-  data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>>;
-  json: string;
-  etag: string;
-  etagHash: string;
-}> {
+async function getCachedAll30mStatsPayload(): Promise<CachedStats30mEntry> {
   if (cachedStats30m && Date.now() - cachedStats30m.updatedAt < STATS_CACHE_TTL_MS) {
     return cachedStats30m;
   }
-
-  const dbData = await getCachedDbAll30mStats();
-
-  const reconciledEntries = await Promise.all(
-    CRYPTO_ASSETS.map(async (asset) => {
-      const reconciled = await computeReconciledPairStats30m(
-        asset.symbol,
-        dbData[asset.symbol]
-      );
-      return [asset.symbol, reconciled] as const;
-    })
-  );
-
-  const data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
-  for (const [sym, bundle] of reconciledEntries) {
-    data[sym] = bundle;
+  if (inFlightStats30mPromise) {
+    return inFlightStats30mPromise;
   }
 
-  const json = JSON.stringify({ stats: data });
-  const etagHash = crypto.createHash('sha1').update(json).digest('hex');
-  const etag = `W/"${etagHash}"`;
+  inFlightStats30mPromise = (async () => {
+    const dbData = await getCachedDbAll30mStats();
+    const data: Partial<Record<CryptoSymbol, Symbol30mStatsBundle>> = {};
 
-  cachedStats30m = { updatedAt: Date.now(), data, json, etag, etagHash };
-  return cachedStats30m;
+    // Обрабатываем монеты небольшими пачками по 3 штуки вместо 23 параллельно — снижает пиковое потребление RAM
+    const BATCH_SIZE = 3;
+    for (let i = 0; i < CRYPTO_ASSETS.length; i += BATCH_SIZE) {
+      const batch = CRYPTO_ASSETS.slice(i, i + BATCH_SIZE);
+      const entries = await Promise.all(
+        batch.map(async (asset) => {
+          const reconciled = await computeReconciledPairStats30m(
+            asset.symbol,
+            dbData[asset.symbol]
+          );
+          return [asset.symbol, reconciled] as const;
+        })
+      );
+      for (const [sym, bundle] of entries) {
+        data[sym] = bundle;
+      }
+    }
+
+    const json = JSON.stringify({ stats: data });
+    const etagHash = crypto.createHash('sha1').update(json).digest('hex');
+    const etag = `W/"${etagHash}"`;
+    const gzip = zlib.gzipSync(Buffer.from(json, 'utf8'), { level: 6 });
+
+    cachedStats30m = { updatedAt: Date.now(), data, gzip, etag, etagHash };
+    return cachedStats30m;
+  })().finally(() => {
+    inFlightStats30mPromise = null;
+  });
+
+  return inFlightStats30mPromise;
 }
 
 async function getCachedAll30mStats(): Promise<
@@ -1199,7 +1226,7 @@ async function handleAutoTradeForClosedSignal(
       if ((signalEvent.confluenceScore ?? 1) < cfg.minConfluenceScore) continue;
       const tradeKey = `open:${rule.id}:${signalEvent.id}`;
       if (executedTradeSignalIds.has(tradeKey)) continue;
-      executedTradeSignalIds.add(tradeKey);
+      rememberExecutedTradeSignalId(tradeKey);
 
       const entryPx = livePrice || signalEvent.price;
       const ownedPositionIds = strategyPositionsRegistry
@@ -1284,7 +1311,7 @@ async function handleAutoTradeForClosedSignal(
     } else if (isExitSignal && rule.closeOnExitSignal) {
       const closeKey = `close:${rule.id}:${signalEvent.id}`;
       if (executedTradeSignalIds.has(closeKey)) continue;
-      executedTradeSignalIds.add(closeKey);
+      rememberExecutedTradeSignalId(closeKey);
 
       const ownedPositionIds = strategyPositionsRegistry
         .filter((r) => r.symbol === rule.symbol && r.strategyId === strategyId)
@@ -2655,7 +2682,13 @@ async function startServer() {
       if (typeof ifNoneMatch === 'string' && ifNoneMatch.includes(payload.etagHash)) {
         return res.status(304).end();
       }
-      res.type('application/json').send(payload.json);
+      res.setHeader('Vary', 'Accept-Encoding');
+      const acceptEnc = String(req.headers['accept-encoding'] || '');
+      if (acceptEnc.includes('gzip')) {
+        res.setHeader('Content-Encoding', 'gzip');
+        return res.type('application/json').send(payload.gzip);
+      }
+      return res.type('application/json').send(zlib.gunzipSync(payload.gzip));
     } catch (error: any) {
       console.error('Failed to fetch 30m trade statistics:', error);
       res
