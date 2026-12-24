@@ -17,6 +17,24 @@ interface DzengiClosedTradesChartProps {
 
 type TradeFilterMode = 'all' | 'live' | 'sim';
 type MetricUnit = 'usd' | 'pct';
+type TimePeriodFilter = 'all' | '1d' | '7d' | '30d' | '90d' | 'custom';
+
+const PERIOD_OPTIONS: Array<{ id: TimePeriodFilter; label: string; ms?: number }> = [
+  { id: '1d', label: '24ч', ms: 24 * 60 * 60 * 1000 },
+  { id: '7d', label: 'Неделя', ms: 7 * 24 * 60 * 60 * 1000 },
+  { id: '30d', label: 'Месяц', ms: 30 * 24 * 60 * 60 * 1000 },
+  { id: '90d', label: '3 мес', ms: 90 * 24 * 60 * 60 * 1000 },
+  { id: 'all', label: 'Всё' },
+  { id: 'custom', label: 'Даты' },
+];
+
+function formatDateInputValue(ms: number): string {
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
 
 const STRATEGY_SHORT: Record<StrategyId, string> = {
   bj_bot: 'Bj Bot',
@@ -60,15 +78,39 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
 }) => {
   const [filterMode, setFilterMode] = useState<TradeFilterMode>('all');
   const [unit, setUnit] = useState<MetricUnit>('usd');
+  const [period, setPeriod] = useState<TimePeriodFilter>('all');
+  const [customFrom, setCustomFrom] = useState<string>(() =>
+    formatDateInputValue(Date.now() - 30 * 24 * 60 * 60 * 1000)
+  );
+  const [customTo, setCustomTo] = useState<string>(() => formatDateInputValue(Date.now()));
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  const closedTradesAsc = useMemo<NormalizedClosedTrade[]>(() => {
+  const dedupedInPeriod = useMemo<NormalizedClosedTrade[]>(() => {
+    const nowMs = Date.now();
+    let startTs = 0;
+    let endTs = Number.POSITIVE_INFINITY;
+
+    if (period === 'custom') {
+      if (customFrom) {
+        const parsed = Date.parse(`${customFrom}T00:00:00`);
+        if (Number.isFinite(parsed)) startTs = parsed;
+      }
+      if (customTo) {
+        const parsed = Date.parse(`${customTo}T23:59:59.999`);
+        if (Number.isFinite(parsed)) endTs = parsed;
+      }
+    } else {
+      const opt = PERIOD_OPTIONS.find((o) => o.id === period);
+      if (opt?.ms) {
+        startTs = nowMs - opt.ms;
+      }
+    }
+
     const dedupMap = new Map<string, NormalizedClosedTrade>();
     for (const log of logs) {
       if (log.action !== 'CLOSE' && log.action !== 'PARTIAL_TP') continue;
       if (log.status !== 'EXECUTED' && log.status !== 'SIMULATED') continue;
-      if (filterMode === 'live' && log.status !== 'EXECUTED') continue;
-      if (filterMode === 'sim' && log.status !== 'SIMULATED') continue;
+      if (log.timestamp < startTs || log.timestamp > endTs) continue;
 
       let hasPct = typeof log.pnlPercent === 'number' && Number.isFinite(log.pnlPercent);
       const hasUsd = typeof log.pnlUsd === 'number' && Number.isFinite(log.pnlUsd);
@@ -135,7 +177,17 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
       }
     }
     return Array.from(dedupMap.values()).sort((a, b) => a.timestamp - b.timestamp);
-  }, [logs, filterMode]);
+  }, [logs, period, customFrom, customTo]);
+
+  const closedTradesAsc = useMemo<NormalizedClosedTrade[]>(() => {
+    if (filterMode === 'live') {
+      return dedupedInPeriod.filter((t) => t.status === 'EXECUTED');
+    }
+    if (filterMode === 'sim') {
+      return dedupedInPeriod.filter((t) => t.status === 'SIMULATED');
+    }
+    return dedupedInPeriod;
+  }, [dedupedInPeriod, filterMode]);
 
   const effectiveUnit: MetricUnit = useMemo(() => {
     if (unit === 'usd' && closedTradesAsc.some((t) => !t.hasUsd)) {
@@ -240,24 +292,12 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
   const plotH = H - PAD_T - PAD_B;
 
   const liveCount = useMemo(
-    () =>
-      logs.filter(
-        (l) =>
-          (l.action === 'CLOSE' || l.action === 'PARTIAL_TP') &&
-          l.status === 'EXECUTED' &&
-          (typeof l.pnlPercent === 'number' || typeof l.pnlUsd === 'number')
-      ).length,
-    [logs]
+    () => dedupedInPeriod.filter((t) => t.status === 'EXECUTED').length,
+    [dedupedInPeriod]
   );
   const simCount = useMemo(
-    () =>
-      logs.filter(
-        (l) =>
-          (l.action === 'CLOSE' || l.action === 'PARTIAL_TP') &&
-          l.status === 'SIMULATED' &&
-          (typeof l.pnlPercent === 'number' || typeof l.pnlUsd === 'number')
-      ).length,
-    [logs]
+    () => dedupedInPeriod.filter((t) => t.status === 'SIMULATED').length,
+    [dedupedInPeriod]
   );
 
   const renderEquitySvg = () => {
@@ -265,7 +305,8 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
     if (pts.length < 2) {
       return (
         <div className="py-10 px-4 text-center text-xs text-slate-500">
-          Пока нет закрытых сделок{filterMode !== 'all' ? ' в выбранном режиме' : ''}. После первого закрытия или частичной фиксации прибыли здесь появится кривая доходности.
+          Нет закрытых сделок{period !== 'all' ? ' за выбранный период' : ''}
+          {filterMode !== 'all' ? ' в выбранном режиме' : ''}. После первого закрытия или частичной фиксации прибыли здесь появится кривая доходности.
         </div>
       );
     }
@@ -590,6 +631,58 @@ export const DzengiClosedTradesChart: React.FC<DzengiClosedTradesChartProps> = (
             ))}
           </div>
         </div>
+      </div>
+
+      {/* Period Filter Bar */}
+      <div className="px-4 py-2 border-b border-white/[0.06] bg-[#0D1118] flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center p-0.5 rounded-lg bg-[#11151D] border border-white/[0.06] flex-wrap">
+          {PERIOD_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => {
+                setPeriod(opt.id);
+                setHoveredIdx(null);
+              }}
+              className={`px-2.5 py-1 rounded-md text-[11px] font-medium transition-colors cursor-pointer ${
+                period === opt.id
+                  ? 'bg-[#222936] text-white font-semibold'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+
+        {period === 'custom' && (
+          <div className="flex items-center gap-2 text-[11px] text-slate-400">
+            <label className="flex items-center gap-1.5">
+              <span>с</span>
+              <input
+                type="date"
+                value={customFrom}
+                onChange={(e) => {
+                  setCustomFrom(e.target.value);
+                  setHoveredIdx(null);
+                }}
+                className="px-2 py-1 rounded-md bg-[#11151D] border border-white/[0.08] text-slate-200 font-mono text-[11px] outline-none focus:border-sky-500/50"
+              />
+            </label>
+            <label className="flex items-center gap-1.5">
+              <span>по</span>
+              <input
+                type="date"
+                value={customTo}
+                onChange={(e) => {
+                  setCustomTo(e.target.value);
+                  setHoveredIdx(null);
+                }}
+                className="px-2 py-1 rounded-md bg-[#11151D] border border-white/[0.08] text-slate-200 font-mono text-[11px] outline-none focus:border-sky-500/50"
+              />
+            </label>
+          </div>
+        )}
       </div>
 
       {/* KPI Metrics Grid */}
