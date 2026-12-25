@@ -590,17 +590,17 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             <div className="flex items-center justify-between gap-3">
               <div>
                 <div className="text-[11px] font-medium text-slate-200">
-                  Частичная фиксация прибыли (25 / 25)
+                  Защита / частичная фиксация прибыли
                 </div>
                 <div className="text-[10px] text-slate-500">
-                  25% на +50% TP (SL → б/у) · 25% на +75% TP (SL → +50% TP) · 50% → TP
+                  LEVERAGE: SL → б/у (+50% TP) и SL → +50% TP (+75% TP) · SPOT / симуляция: 25 / 25
                 </div>
               </div>
               <button
                 type="button"
                 role="switch"
                 aria-checked={config.autoPartialTp ?? true}
-                aria-label="Частичная фиксация прибыли"
+                aria-label="Защита и частичная фиксация прибыли"
                 disabled={saving}
                 onClick={() =>
                   onUpdateConfig({
@@ -624,8 +624,8 @@ export const DzengiTradePanel: React.FC<DzengiTradePanelProps> = ({
             </div>
 
             {(config.autoPartialTp ?? true) && (
-              <div className="text-[10px] font-mono tabular-nums text-emerald-400/90">
-                Итог от TP: +12.5% (откат &gt;50%) / +56.3% (откат &gt;75%) / +81.3% (полный TP)
+              <div className="text-[10px] text-slate-400">
+                Для LEVERAGE на Dzengi API закрывает позицию целиком, поэтому бот не режет её раньше TP, а подтягивает стоп.
               </div>
             )}
           </div>

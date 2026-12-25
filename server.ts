@@ -1723,7 +1723,7 @@ async function runServerMarketScan(): Promise<void> {
           percent: stageSpec.relativePctOfRemaining,
           signalType: stageSpec.label,
         });
-        if (res.tooSmall) {
+        if (res.tooSmall || res.skippedUnsupported) {
           partialTpStageByPosId.set(pos.positionId, 2);
           const tracked = strategyPositionsRegistry.find((r) => r.positionId === pos.positionId);
           if (tracked) {
@@ -1804,7 +1804,7 @@ async function runServerMarketScan(): Promise<void> {
         if (doPartial && currentStage === 1 && refreshedStage === 1) {
           await executeStageClose(plan.stages[1], 2);
         }
-        if (doBe && !recentlyClosedPositionIds.has(pos.positionId)) {
+        if ((doBe || doPartial) && !recentlyClosedPositionIds.has(pos.positionId)) {
           const lockSl = getPriceAtTpProgress(pos, 0.5);
           if (lockSl && lockSl > 0) {
             await tryMoveLivePositionToBreakeven(pos, livePrice, strategyId, 'SL → +50% TP', {

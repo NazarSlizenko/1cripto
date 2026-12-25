@@ -2278,6 +2278,7 @@ export async function partialCloseDzengiPosition(
   executed?: boolean;
   fullyClosed?: boolean;
   tooSmall?: boolean;
+  skippedUnsupported?: boolean;
   remainingQuantity?: number;
   remainingMarginUsd?: number;
 }> {
@@ -2385,135 +2386,20 @@ export async function partialCloseDzengiPosition(
   }
 
   const posAccountId = normalizeDzengiAccountId(pos.accountId);
-  let attemptedEndpoint = isLeveragePos ? '/api/v2/closeTradingPosition' : '/api/v2/order';
-  let hadAccountId = Boolean(posAccountId);
+  const attemptedEndpoint = isLeveragePos ? '/api/v2/closeTradingPosition' : '/api/v2/order';
+  const hadAccountId = Boolean(posAccountId);
 
   try {
     const qtyStr = formatPlainDecimal(closeQty, qtyDec);
     if (isLeveragePos) {
-      const startedAt = Date.now();
-      const closeParams: Record<string, string | number | boolean | undefined> = {
-        positionId: pos.positionId,
-        quantity: qtyStr,
-        ...(posAccountId ? { accountId: posAccountId } : {}),
-      };
-      let result: any;
-      try {
-        result = await dzengiSignedRequest<any>(
-          'POST',
-          '/api/v2/closeTradingPosition',
-          closeParams
-        );
-      } catch (firstErr: any) {
-        const errMsg = String(firstErr?.message || '').toLowerCase();
-        if (!posAccountId && errMsg.includes('can not find account')) {
-          const accSummary = await fetchDzengiAccountSummary().catch(() => null);
-          const fallbackAcc = normalizeDzengiAccountId(accSummary?.leverageAccountId);
-          if (fallbackAcc) {
-            hadAccountId = true;
-            result = await dzengiSignedRequest<any>(
-              'POST',
-              '/api/v2/closeTradingPosition',
-              { ...closeParams, accountId: fallbackAcc }
-            );
-          } else {
-            throw firstErr;
-          }
-        } else {
-          throw firstErr;
-        }
-      }
-
-      const [afterPositions, fillSummary] = await Promise.all([
-        fetchDzengiOpenPositions().catch(() => null),
-        fetchDzengiTradeFillSummary(pos.symbol, {
-          orderId: result?.orderId ? String(result.orderId) : undefined,
-          afterTimestamp: startedAt,
-        }),
-      ]);
-      const stillOpen = afterPositions?.find((p) => p.positionId === pos.positionId);
-      const actualClosedQty = stillOpen
-        ? Math.max(0, Number((pos.quantity - stillOpen.quantity).toFixed(qtyDec)))
-        : pos.quantity;
-      const fullyClosed = afterPositions !== null && !stillOpen;
-      const effectiveClosedQty = actualClosedQty > 0 ? actualClosedQty : closeQty;
-      const effectiveRatio = Math.min(1, Math.max(0, effectiveClosedQty / pos.quantity));
-      const effectiveClosedMargin = Number((totalMarginUsd * effectiveRatio).toFixed(2));
-      const resCloseRaw =
-        toFiniteNumber(result?.closePrice) ??
-        toFiniteNumber(result?.closedPrice) ??
-        toFiniteNumber(result?.avgPrice) ??
-        toFiniteNumber(result?.execPrice) ??
-        toFiniteNumber(result?.price);
-      const finalExitPx =
-        resCloseRaw && resCloseRaw > 0
-          ? resCloseRaw
-          : fillSummary?.avgPrice && fillSummary.avgPrice > 0
-          ? fillSummary.avgPrice
-          : exitPx;
-
-      const parsedFin = extractFeeAndNetProfit({
-        raw: result,
-        openPrice: pos.openPrice,
-        closePrice: finalExitPx,
-        quantity: effectiveClosedQty,
-        side: pos.side,
-        extraFeeUsd: fillSummary?.commissionUsd,
-      });
-
-      const finalOutcome = computeDzengiTradeOutcome({
-        openPrice: pos.openPrice,
-        closePrice: finalExitPx,
-        side: pos.side,
-        leverage: lev,
-        marginUsd: effectiveClosedMargin,
-        realizedProfit: parsedFin.profit,
-      });
-      const pnlPercent =
-        typeof parsedFin.profit === 'number' &&
-        !isNaN(parsedFin.profit) &&
-        effectiveClosedMargin > 0
-          ? (parsedFin.profit / effectiveClosedMargin) * 100
-          : finalOutcome.pnlPercent;
-
-      const fSign = pnlPercent >= 0 ? '+' : '';
-      const fUsd =
-        typeof finalOutcome.pnlUsd === 'number' && !isNaN(finalOutcome.pnlUsd)
-          ? `, ${finalOutcome.pnlUsd >= 0 ? '+' : ''}$${finalOutcome.pnlUsd.toFixed(2)}`
-          : '';
-      const feeText =
-        parsedFin.feeUsd && parsedFin.feeUsd > 0
-          ? ` (ком. -$${parsedFin.feeUsd.toFixed(2)})`
-          : '';
-
+      // В REST API Dzengi endpoint /api/v2/closeTradingPosition игнорирует quantity и закрывает 100% позиции.
+      // Чтобы не закрывать всю сделку раньше времени на +50% TP, пропускаем частичное закрытие на LEVERAGE
+      // и оставляем защиту прибыли через перенос SL (безубыток на +50% TP и SL → +50% TP на +75% TP).
       return {
-        executed: true,
-        fullyClosed,
-        remainingQuantity: stillOpen ? stillOpen.quantity : 0,
-        remainingMarginUsd: stillOpen
-          ? stillOpen.marginUsd ?? Math.max(0, totalMarginUsd - effectiveClosedMargin)
-          : 0,
-        log: {
-          ...baseLog,
-          quantity: effectiveClosedQty,
-          marginUsd: effectiveClosedMargin,
-          notionalUsd: Number((effectiveClosedQty * finalExitPx).toFixed(2)),
-          price: finalExitPx,
-          exitPrice: finalOutcome.exitPrice,
-          priceChangePercent: finalOutcome.priceChangePercent,
-          pnlPercent,
-          pnlUsd: finalOutcome.pnlUsd,
-          feeUsd: parsedFin.feeUsd,
-          grossPnlUsd: parsedFin.grossProfit,
-          exchangeSynced: Boolean(
-            (resCloseRaw && resCloseRaw > 0) ||
-              (fillSummary?.avgPrice && fillSummary.avgPrice > 0)
-          ),
-          status: 'EXECUTED',
-          message: fullyClosed
-            ? `Биржа закрыла позицию полностью при частичной фиксации (${effectiveClosedQty} ${pos.symbol}): ${fSign}${pnlPercent.toFixed(2)}%${fUsd}${feeText}`
-            : `Зафиксировано ${pct}% прибыли (${effectiveClosedQty} ${pos.symbol}): ${fSign}${pnlPercent.toFixed(2)}%${fUsd}${feeText}. Осталось ${stillOpen?.quantity ?? remQty}`,
-        },
+        executed: false,
+        skippedUnsupported: true,
+        remainingQuantity: pos.quantity,
+        remainingMarginUsd: totalMarginUsd,
       };
     }
 
